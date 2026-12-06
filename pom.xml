@@ -30,9 +30,14 @@
 		<java.version>25</java.version>
 	</properties>
 	<dependencies>
+		<!--
+			Boot 4 splits the old web starter. The factory needs RestClient and
+			Jackson for M1, but no servlet container; spring-boot-starter-restclient
+			is the precise starter for that.
+		-->
 		<dependency>
 			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter</artifactId>
+			<artifactId>spring-boot-starter-restclient</artifactId>
 		</dependency>
 
 		<dependency>

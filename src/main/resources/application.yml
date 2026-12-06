@@ -1,0 +1,24 @@
+spring:
+  application:
+    name: aifactory
+  main:
+    web-application-type: none
+    banner-mode: off
+    log-startup-info: false
+
+logging:
+  level:
+    root: warn
+
+factory:
+  opencode:
+    executable: opencode
+    attach-url: ""
+  models:
+    plan: opencode/big-pickle
+    implement: opencode/big-pickle
+    review: opencode/big-pickle
+  attempts:
+    implement: 3
+    review: 3
+  gate-timeout: 900s
