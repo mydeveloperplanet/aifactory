@@ -7,7 +7,7 @@ spec ──▶ plan ──▶ (you approve / comment) ──▶ implement ──
                                                         ──▶ review ──▶ (you approve / comment) ──▶ done
 ```
 
-Status: agreed design, nothing implemented yet.
+Status: agreed design, nothing implemented yet. Quota assumptions re-verified against a live OpenCode 2.4.5 server on 2026-12-06 (D11, §8.5, §13).
 Input requirements: [`notes/initial-features.md`](../notes/initial-features.md).
 Superseded constraint: Spring AI (see [ADR-0001](adr/0001-drop-spring-ai.md)).
 API contract: [`docs/opencode-openapi-2.4.5.json`](opencode-openapi-2.4.5.json) (OpenAPI 3.1.0, 166 paths, captured from a live `opencode serve`).
@@ -24,19 +24,19 @@ Every decision below was settled deliberately; the rationale matters more than t
 | D2 | OpenCode 2.4.5 runs as a **server spawned and owned by the factory** (`opencode serve`, ephemeral port, generated password, killed on exit). `--server <url>` attaches instead. | Guarantees the running server *is* 2.4.5, keeps factory sessions out of your interactive session list, clean shutdown. |
 | D3 | Hand-written thin typed client for the ~12 endpoints used. No code generation. | "Best integration" means knowing the contract and precision on failure modes, not owning 500 generated classes for 7% of a 166-path API. |
 | D4 | The state machine is **plain Java**. No LLM in control flow, no LLM decides transitions, gating or consent. | A hallucinating model may waste a turn; it must never corrupt a run or approve on your behalf. |
-| D5 | No separate "brain" LLM. The free-form initial request is the **planner session's first prompt**. | OpenCode is already an LLM with file tools — better at parsing than a generic completion call, and it spends no extra quota. |
+| D5 | No separate "brain" LLM. The free-form initial request is the **planner session's first prompt**. | OpenCode is already an LLM with file tools — better at parsing than a generic completion call, and it stays off the metered `experimental/generate/*` path. |
 | D6 | Consent is **mechanical**: reserved `/`-commands. Any other text is feedback. | "Looks good, but change X" must never be read as approval. |
 | D7 | One **git worktree per run**, sibling of the target repo. All changes and artifacts live inside it. | Your checkout is untouched; the worktree shares the object DB, so `git merge factory/<runId>` works immediately in your repo. |
-| D8 | Nothing is written to `$HOME` by the factory; the spawned server gets `XDG_DATA_HOME` pinned inside the run. | Q35. Self-contained runs, trivially discardable. |
-| D9 | One OpenCode **session per phase**; fix iterations continue within the phase's session. Reviewer gets a **fresh session every pass**. | Disk is the source of truth; a 3-hour agent session compacts away its own plan. A fresh reviewer cannot grade its own homework. |
+| D8 | Nothing is written to `$HOME` by the factory; the spawned server gets `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` pinned inside the run. | Q35. `XDG_DATA_HOME` alone is not enough: `opencode debug paths` shows `state/` and `cache/` still resolve to `$HOME` unless their XDG vars are set too. Self-contained runs, trivially discardable. |
+| D9 | One OpenCode **session per phase**, created with an explicit `title`; fix iterations continue within the phase's session. Reviewer gets a **fresh session every pass**. | Disk is the source of truth; a 3-hour agent session compacts away its own plan. A fresh reviewer cannot grade its own homework. An explicit title avoids OpenCode's auto-title generation — an ancillary call we never need and never want in the run path. |
 | D10 | Worker roles are **agent profiles owned by the factory**, injected via `OPENCODE_CONFIG_CONTENT` at server spawn. | Tool restrictions are the real safety mechanism: a planner that cannot write, a reviewer that cannot edit. Nothing of the factory ends up in the target repo's history. |
-| D11 | Model/provider is **config read from `/api/model`**. A `429` is a **first-class pause**, honouring `retryAfterMs`. | Free `opencode/*` models are rate-limited with ~14 h retry windows. Losing a run to quota would make the tool useless. |
+| D11 | Model/provider is **config read from `application.yml`** and validated against `/api/model`. Session prompts are the run path; a `429` on one is a **defensive pause**, honouring `retryAfterMs`. | Measured on this machine: session prompts on `opencode/big-pickle` (and the `-free` models) run without a limit, while the stateless `experimental/generate/*` family returns `429` with a *"Free usage limit reached"* message and a daily reset at 00:00 UTC. The factory never calls `generate/*` (D5), so the 429 handler is insurance against an unexpected limit, not a premise. Losing a run to one would still make the tool useless. |
 | D12 | Gate command comes from **`.factory.yml`** in the target repo; absent → no gate, said loudly. | `./mvnw verify` ≠ `npm test`. The gate travels with the repo and is reviewable in a PR. |
 | D13 | Plans are **anchored**: stable step ids `S1…Sn` with acceptance criteria, plus a blocking `## Open questions` section. | An addressable plan makes review findings and commits checkable; prose plans get rubber-stamped. |
 | D14 | Implement runs **one prompt per step**, committing per step with trailers. Gate runs at **phase end** and on demand. | Attribution, resumability at a step boundary, and `git log` that reads like the plan — without paying `verify` ten times. |
 | D15 | Reviews produce **addressable findings** `F1…Fn` with severity; `/approve` is refused while a `blocker` is open. | Distinguishes "the agent holds the run hostage over a nitpick" from "you were told". |
 | D16 | The REPL is **non-blocking**; text typed during a phase is **steered** into the live session (`delivery: steer`). | Mid-flight correction without discarding an hour of work. |
-| D17 | Atomic **`state.json` snapshot** per transition; `factory resume <runId>`. | A 14-hour quota pause cannot require the process to stay alive. |
+| D17 | Atomic **`state.json` snapshot** per transition; `factory resume <runId>`. | A long pause (provider 429, server down) cannot require the process to stay alive. |
 
 ---
 
@@ -120,6 +120,8 @@ stateDiagram-v2
 | `Fixing` | implementer | `implement` (resumed) | fix commits |
 | `Reviewing` | reviewer | **fresh** `review-<n>` | `review-<n>.md` |
 
+Only a `429` that **blocks a session prompt** reaches `Paused`. A `429` from an ancillary call (auto-title, compaction, `generate/*`) is logged and ignored — it never changes the phase (§8.5).
+
 Feedback you give at a gate is written to `docs/factory/<runId>/feedback/<phase>-<n>.md`, **committed**, and forwarded verbatim into the next prompt of the relevant session.
 
 ---
@@ -142,7 +144,7 @@ Feedback you give at a gate is written to `docs/factory/<runId>/feedback/<phase>
     ├── state.json                      # atomic snapshot, D17
     ├── events.ndjson                   # raw SSE, append-only
     ├── briefs/plan-1.md, …             # exactly what was sent to the worker
-    └── xdg/                            # XDG_DATA_HOME for the spawned server
+    └── xdg/                            # XDG_DATA/STATE/CACHE_HOME for the spawned server
 ```
 
 * **runId**: `<yyyyMMdd-HHmm>-<4 hex>`, e.g. `7f3a1c` in branch `factory/7f3a1c`.
@@ -237,7 +239,7 @@ Anything starting with `/` is a command; **all other text is feedback** (D6).
 | `/approve [--force]` | Accept the current artifact. Refused if open questions (plan) or open blockers (review) exist. |
 | `/comment [Fx:] <text>` | Explicit form of plain-text feedback; `Fx:` scopes it to a finding. |
 | `/show plan \| diff \| review \| gate \| request \| log \| brief [n]` | Print an artifact, paged. |
-| `/status` | One table: run id, repo, worktree, branch, phase, step, attempts (implement 2/3, review 2/3), gate result, model per phase, quota pause ETA, elapsed. |
+| `/status` | One table: run id, repo, worktree, branch, phase, step, attempts (implement 2/3, review 2/3), gate result, model per phase, quota reset time, elapsed. |
 | `/gate` | Run the gate now and print the result. |
 | `/pause` / `/resume` | Suspend / continue. `/resume` also clears a quota pause early (at your risk). |
 | `/abort` | End the run; worktree and transcript are left intact. |
@@ -250,7 +252,7 @@ Anything starting with `/` is a command; **all other text is feedback** (D6).
 run 7f3a1c   repo /data/repos/foo   branch factory/7f3a1c
 phase  IMPLEMENTING (step S4 of 11)   attempts 1/3   gate n/a
 model  plan opencode/big-pickle  implement opencode/big-pickle  review opencode/big-pickle
-quota  PAUSED — provider rate_limit, resume in 13h 52m (auto)
+quota  PAUSED — provider rate_limit, resume at 01:00 (auto)
 ```
 
 ---
@@ -260,8 +262,11 @@ quota  PAUSED — provider rate_limit, resume in 13h 52m (auto)
 ### 8.1 Server
 
 * Spawn: `opencode serve --hostname 127.0.0.1 --port 0` with
-  `XDG_DATA_HOME=<worktree>/.factory/xdg`,
-  `OPENCODE_CONFIG_CONTENT=<agent profiles + provider policy>`.
+  `XDG_DATA_HOME=<worktree>/.factory/xdg/data`,
+  `XDG_STATE_HOME=<worktree>/.factory/xdg/state`,
+  `XDG_CACHE_HOME=<worktree>/.factory/xdg/cache`,
+  `OPENCODE_CONFIG_CONTENT=<agent profiles + provider policy>`. `HOME` is left untouched
+  and nothing should resolve under it; verify with `opencode debug paths` under this env.
 * The port is read from stdout (`server listening on http://…`); the password from the
   `server password <token>` line and used as **basic auth** (`opencode:<password>`).
 * Attach mode: `--server http://127.0.0.1:4096` (+ `OPENCODE_PASSWORD` if set).
@@ -275,17 +280,25 @@ All paths verified against `docs/opencode-openapi-2.4.5.json`. The **spec is the
 |---|---|
 | Version/health | `GET /api/info` |
 | Model catalogue | `GET /api/model`, `GET /api/model/default` |
-| Create session | `POST /api/session` — body `{agent?, model?, location:{directory}}` |
-| Send prompt (async-admitted) | `POST /api/session/{id}/prompt` — `{prompt:{text}, delivery:"steer"\|"queue"}` |
+| Create session | `POST /api/session` — body `{title, agent?, model?:{providerID,id,variant?}, location:{directory}}` |
+| Send prompt (async-admitted) | `POST /api/session/{id}/prompt` — `{text, delivery:"steer"\|"queue"}` |
 | Wait for idle | `POST /api/experimental/session/{id}/wait` |
 | Interrupt | `POST /api/session/{id}/interrupt` |
 | Message history | `GET /api/session/{id}/context`, `GET /api/session/{id}/message` |
 | Working diff | `GET /api/session/{id}/diff` |
 | Permission requests | `GET /api/session/{id}/permission`, `POST /api/session/{id}/permission/{requestID}/reply` `{reply:"once"\|"always"\|"reject"}` |
 | Event stream (SSE) | `GET /api/event` |
-| Stateless generation (unused by default, D5) | `POST /api/experimental/generate/text` |
+| Stateless generation (**metered; not used**, D5) | `POST /api/experimental/generate/text` |
 
-Directory scoping: pass `location.directory` on `POST` bodies and the `directory` query parameter on `GET`s. (The v2 JS client rewrites these into `location[directory]` / `x-opencode-directory`; the spec shows which form each route accepts — verify per route, do not assume.)
+Directory scoping: `location.directory` in `POST` bodies, `location[directory]` (deepObject) as a `GET` query parameter. The v2 JS client also accepts `x-opencode-directory`; the spec shows which form each route accepts — verify per route, do not assume.
+
+Contract details confirmed against a live 2.4.5 server:
+
+* **Model refs use `id`, not `modelID`**: `{"providerID":"opencode","id":"big-pickle","variant":"default"}`. A `modelID` key is rejected with `ModelNotFoundError`.
+* **`model` is optional** on session create; a session without one uses the server default. Validation is lenient — a bad model is only discovered on the first prompt.
+* **`GET /api/model` is eventually populated.** A freshly spawned server returned `data: []` for the first ~3 s while the models.dev catalogue was fetched, then the full list. Treat empty as *not ready* and retry with backoff; never as "no models". A warm catalogue can be cached in `.factory/xdg/`.
+* **Always send `title`** when creating a phase session (D9) so OpenCode does not spend an auto-title generation call.
+* **`generate/text`** resolves the model from the server's *base* configuration and ignores a `location` in the body. It is the metered path (§8.5) and is not used.
 
 ### 8.3 Agent profiles (D10)
 
@@ -317,12 +330,17 @@ Errors are discriminated by `_tag` (`ProviderRequestError`, `ServiceUnavailableE
  "message":"Free usage limit reached…","status":429,"retryAfterMs":50417000}
 ```
 
+*Where* a `429` appears matters more than the `429` itself. Measured on this machine (OpenCode 2.4.5, 2026-12-06): `POST /api/experimental/generate/text` returned `429` with the free-tier message for `big-pickle`, a `-free` model, and every location — while `POST /api/session/{id}/prompt` on the same model, on the same server, and on a freshly spawned server, succeeded (including a tool call). The `retryAfterMs` values count down to a fixed **daily reset at 00:00 UTC**, not a fixed ~14 h window. **Session prompts, the only call on the run path, are not rate-limited.**
+
 | Condition | Factory behaviour |
 |---|---|
-| `reason: rate_limit` (429) | `PAUSED`, wake at `now + retryAfterMs`, snapshot state, keep the session warm |
+| `429` on a **session prompt** | `PAUSED`, wake at `now + retryAfterMs`, snapshot state, keep the session warm. Keep both a duration (monotonic) and the absolute reset time (`issuedAt + retryAfterMs`) for `/status`. |
+| `429` on an **ancillary call** (auto-title, compaction, anything under `generate/*`) | log to `events.ndjson` and continue. Never pause the run for a call that does not block a turn. |
 | server unreachable | reconnect with backoff (max 5 min), same pause path |
 | provider 5xx / 502 | bounded retry (3) within the phase, then pause and report |
 | other 4xx | fail the phase, keep the worktree, print the typed error |
+
+The mapping lives in one place (`_tag` → `FactoryException`), and the pause decision is made by the engine, not the HTTP client: `retryable` describes the call, `blocksPhase` describes the engine's state.
 
 ---
 
@@ -398,7 +416,7 @@ factory:
 | Contract | `OpenCodeClient` against a stub server built from the recorded examples in `docs/opencode-openapi-2.4.5.json`; asserts we never send an undocumented field |
 | SSE | Replay a recorded `events.ndjson`; assert out-of-order and duplicate events are tolerated |
 | Worktree | Real `git` in a temp dir: create, commit with trailers, dirty-tree refusal, discard |
-| Live smoke | `scripts/smoke.sh` — real server, one trivial spec, one trivial plan; skipped unless quota is available |
+| Live smoke | `scripts/smoke.sh` — real server, one trivial spec, one trivial plan. Uses the session path only, so it is **not** gated on the free-tier `generate/*` allowance. |
 
 The state machine is pure, so the whole approval logic is testable without any model — that is the point of D4.
 
@@ -413,19 +431,20 @@ The state machine is pure, so the whole approval logic is testable without any m
 | **M2 — Plan loop** | Intake, anchored plan, `/approve`/`/comment`, open-questions gate, commits, `state.json`, `/status`, `/show`. |
 | **M3 — Implement loop** | Per-step prompts and commits, gate, bounded retries, feedback files, steer. |
 | **M4 — Review loop** | Fresh reviewer, diff + gate evidence, findings with severity, fix loop, blocker refusal, `/approve --force`. |
-| **M5 — Durability** | Quota pause and auto-resume, `factory resume <runId>`, `XDG_DATA_HOME` pinning, discard/cleanup. |
+| **M5 — Durability** | Defensive quota pause and auto-resume, `factory resume <runId>`, `XDG_*` pinning, discard/cleanup. |
 
 ---
 
 ## 13. Open spikes
 
-1. **GitHub Copilot as a provider.** Copilot OAuth is stored (`opencode auth list`) but the
+1. **GitHub Copilot as an optional provider.** Copilot OAuth is stored (`opencode auth list`) but the
    provider is not enabled or exposed by `serve` on this machine; enabling it via
-   `OPENCODE_CONFIG_CONTENT` added no models. If it works, the free-tier quota problem (D11)
-   disappears for you. Verify before M1 ships anything users depend on.
-2. **`XDG_DATA_HOME` honoured by `opencode serve`.** `opencode debug paths` reports
-   `~/.local/share/opencode` today. If it is ignored, the spawned server writes to `$HOME`
-   and D8 needs a fallback (e.g. a per-run `HOME`).
+   `OPENCODE_CONFIG_CONTENT` adds no models. This is now a **preference, not a quota fix** (D11):
+   session prompts already run without a limit. Revisit only if a non-`opencode` provider is wanted.
+2. **`XDG_*` pinning — mostly resolved.** `XDG_DATA_HOME` is honoured by `opencode serve`
+   (`data/`, `log/`, `repos/`, `db` move under it), but `state/` and `cache/` still resolve to
+   `$HOME` unless `XDG_STATE_HOME` and `XDG_CACHE_HOME` are pinned too (D8). Verify with
+   `opencode debug paths` under the run's env; if any path still escapes, fall back to a per-run `HOME`.
 3. **`delivery: "steer"` semantics** when a session is between steps rather than mid-stream.
 4. **Exact SSE event names** for this build (`permission.v2.asked`, session/message lifecycle):
    read them from the spec, then confirm against a recorded stream.
