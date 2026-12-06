@@ -13,5 +13,6 @@ The workflow should be as follows:
 
 Design Constraints
 1. Spring Boot 4.2.0 must be used
-2. Spring AI must be used for creating the orchestrator of the factory
+2. ~~Spring AI must be used for creating the orchestrator of the factory~~ — superseded, see docs/adr/0001-drop-spring-ai.md. OpenCode owns both the agent runtime and model access; the orchestrator is a plain Java state machine.
 3. OpenCode 2.4.5 must be used, it runs as server
+4. No writes to the user's home directory; all changes and artifacts stay inside the target repository and its per-run worktree.
