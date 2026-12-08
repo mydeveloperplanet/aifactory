@@ -1,5 +1,8 @@
 package com.mydeveloperplanet.aifactory.cli;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -7,10 +10,12 @@ import java.util.Locale;
 import java.util.Optional;
 
 import com.mydeveloperplanet.aifactory.FactoryException;
+import com.mydeveloperplanet.aifactory.config.FactoryProperties;
 import com.mydeveloperplanet.aifactory.domain.GateResult;
 import com.mydeveloperplanet.aifactory.domain.Repository;
 import com.mydeveloperplanet.aifactory.domain.RunId;
 import com.mydeveloperplanet.aifactory.domain.Worktree;
+import com.mydeveloperplanet.aifactory.engine.RunEngineFactory;
 import com.mydeveloperplanet.aifactory.gate.GateConfig;
 import com.mydeveloperplanet.aifactory.gate.GateConfigLoader;
 import com.mydeveloperplanet.aifactory.gate.GateRunner;
@@ -22,9 +27,9 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
- * M0 command dispatcher. It is an {@link ApplicationRunner} so the same bean can be
- * extended into the REPL in M2, and an {@link ExitCodeGenerator} so shell scripts get
- * a meaningful exit status.
+ * CLI command dispatcher: the M0 repository/worktree/gate commands plus the M2 plan
+ * loop. It is an {@link ApplicationRunner} so the REPL starts inside Spring Boot, and an
+ * {@link ExitCodeGenerator} so shell scripts get a meaningful exit status.
  */
 @Component
 @ConditionalOnProperty(prefix = "factory.cli", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -40,15 +45,21 @@ public class FactoryCli implements ApplicationRunner, ExitCodeGenerator {
 
 	private final Renderer renderer;
 
+	private final RunEngineFactory engineFactory;
+
+	private final FactoryProperties properties;
+
 	private volatile int exitCode;
 
 	public FactoryCli(CommandParser parser, WorktreeManager worktrees, GateConfigLoader gateConfigs,
-			GateRunner gates, Renderer renderer) {
+			GateRunner gates, Renderer renderer, RunEngineFactory engineFactory, FactoryProperties properties) {
 		this.parser = parser;
 		this.worktrees = worktrees;
 		this.gateConfigs = gateConfigs;
 		this.gates = gates;
 		this.renderer = renderer;
+		this.engineFactory = engineFactory;
+		this.properties = properties;
 	}
 
 	@Override
@@ -93,6 +104,7 @@ public class FactoryCli implements ApplicationRunner, ExitCodeGenerator {
 				check(check.repo());
 				yield 0;
 			}
+			case CliCommand.Run run -> runRepl(run);
 			case CliCommand.CreateWorktree create -> {
 				createWorktree(create);
 				yield 0;
@@ -104,6 +116,12 @@ public class FactoryCli implements ApplicationRunner, ExitCodeGenerator {
 			case CliCommand.RunGate gate -> gate(gate);
 			case CliCommand.RunSetup setup -> setup(setup);
 		};
+	}
+
+	private int runRepl(CliCommand.Run command) {
+		BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+		return new Repl(this.renderer, this.engineFactory, this.properties, input).run(command.repo(),
+				command.request());
 	}
 
 	private void check(Path candidate) {

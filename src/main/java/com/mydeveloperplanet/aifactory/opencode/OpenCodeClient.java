@@ -15,6 +15,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
+import com.mydeveloperplanet.aifactory.opencode.dto.ContextEnvelope;
 import com.mydeveloperplanet.aifactory.opencode.dto.CreateSessionRequest;
 import com.mydeveloperplanet.aifactory.opencode.dto.FileDiff;
 import com.mydeveloperplanet.aifactory.opencode.dto.FileDiffEnvelope;
@@ -30,6 +31,7 @@ import com.mydeveloperplanet.aifactory.opencode.dto.ServerInfo;
 import com.mydeveloperplanet.aifactory.opencode.dto.SessionEnvelope;
 import com.mydeveloperplanet.aifactory.opencode.dto.SessionInfo;
 import com.mydeveloperplanet.aifactory.opencode.dto.SessionInterruptResponse;
+import com.mydeveloperplanet.aifactory.opencode.dto.SessionMessage;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
@@ -121,6 +123,24 @@ public class OpenCodeClient implements AutoCloseable {
 		FileDiffEnvelope envelope = get("/api/session/" + encode(sessionId) + "/diff", FileDiffEnvelope.class,
 				"get session diff");
 		return (envelope == null || envelope.data() == null) ? List.of() : envelope.data();
+	}
+
+	public List<SessionMessage> context(String sessionId) {
+		ContextEnvelope envelope = get("/api/session/" + encode(sessionId) + "/context", ContextEnvelope.class,
+				"get session context");
+		return (envelope == null || envelope.data() == null) ? List.of() : envelope.data();
+	}
+
+	/** Text of the most recent assistant turn, empty when the session has not replied yet. */
+	public Optional<String> lastAssistantText(String sessionId) {
+		List<SessionMessage> messages = context(sessionId);
+		for (int index = messages.size() - 1; index >= 0; index--) {
+			SessionMessage message = messages.get(index);
+			if (message != null && "assistant".equals(message.type())) {
+				return Optional.of(message.assistantText());
+			}
+		}
+		return Optional.empty();
 	}
 
 	public List<PermissionRequest> permissions(String sessionId) {

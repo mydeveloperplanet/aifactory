@@ -141,4 +141,50 @@ class CommandParserTest {
 			.hasMessageContaining("no positional arguments");
 	}
 
+	@Test
+	void parsesRunWithAnOptionalInlineRequest() {
+		CliCommand.Run run = (CliCommand.Run) parser.parse("--repo", "/tmp/repo", "run", "Add", "projects");
+
+		assertThat(run.repo()).isEqualTo(Path.of("/tmp/repo"));
+		assertThat(run.request()).contains("Add projects");
+		assertThat(((CliCommand.Run) parser.parse("--repo", "/tmp/repo", "run")).request()).isEmpty();
+	}
+
+	@Test
+	void plainReplTextIsFeedback() {
+		ReplCommand command = parser.parseRepl("looks good, but change X");
+
+		assertThat(command).isInstanceOf(ReplCommand.Feedback.class);
+		assertThat(((ReplCommand.Feedback) command).text()).isEqualTo("looks good, but change X");
+	}
+
+	@Test
+	void parsesReplApprovalAndForce() {
+		assertThat(parser.parseRepl("/approve")).isEqualTo(new ReplCommand.Approve(false));
+		assertThat(parser.parseRepl("/approve --force")).isEqualTo(new ReplCommand.Approve(true));
+	}
+
+	@Test
+	void parsesReplCommentAndShow() {
+		assertThat(parser.parseRepl("/comment F2: use ProblemDetail"))
+			.isEqualTo(new ReplCommand.Comment("F2: use ProblemDetail"));
+
+		ReplCommand.Show show = (ReplCommand.Show) parser.parseRepl("/show plan 2");
+		assertThat(show.artifact()).isEqualTo("plan");
+		assertThat(show.index()).hasValue(2);
+		assertThat(((ReplCommand.Show) parser.parseRepl("/show brief")).index()).isEmpty();
+	}
+
+	@Test
+	void rejectsUnknownSlashCommandBecauseOnlySlashCommandsAct() {
+		assertThatThrownBy(() -> parser.parseRepl("/deploy"))
+			.isInstanceOf(CliUsageException.class)
+			.hasMessageContaining("unknown command");
+	}
+
+	@Test
+	void blankLineIsNotFeedback() {
+		assertThat(parser.parseRepl("   ")).isInstanceOf(ReplCommand.Blank.class);
+	}
+
 }

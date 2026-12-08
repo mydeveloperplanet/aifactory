@@ -42,6 +42,10 @@ public class Renderer {
 		out.print(text);
 	}
 
+	public void flush() {
+		out.flush();
+	}
+
 	public void errorPrint(String text) {
 		err.print(text);
 	}

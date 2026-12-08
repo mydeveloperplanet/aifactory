@@ -67,6 +67,7 @@ public final class ServerProcess implements AutoCloseable {
 		Objects.requireNonNull(xdgRoot, "xdgRoot");
 		Objects.requireNonNull(logFile, "logFile");
 		Objects.requireNonNull(startupTimeout, "startupTimeout");
+		Path configFile = workDirectory.toAbsolutePath().normalize().resolve(".factory").resolve("opencode.json");
 		try {
 			Files.createDirectories(xdgRoot.resolve("data"));
 			Files.createDirectories(xdgRoot.resolve("state"));
@@ -74,6 +75,10 @@ public final class ServerProcess implements AutoCloseable {
 			Path parent = logFile.getParent();
 			if (parent != null) {
 				Files.createDirectories(parent);
+			}
+			if (configContent != null && !configContent.isBlank()) {
+				Files.createDirectories(configFile.getParent());
+				Files.writeString(configFile, configContent, StandardCharsets.UTF_8);
 			}
 		}
 		catch (IOException ex) {
@@ -90,6 +95,11 @@ public final class ServerProcess implements AutoCloseable {
 		env.put("XDG_STATE_HOME", xdgRoot.resolve("state").toString());
 		env.put("XDG_CACHE_HOME", xdgRoot.resolve("cache").toString());
 		if (configContent != null && !configContent.isBlank()) {
+			// The pinned OpenCode 2.4.5 build does not pick up agent profiles from
+			// OPENCODE_CONFIG_CONTENT, so the profiles are written to the uncommitted
+			// .factory/ directory and passed with OPENCODE_CONFIG. Both variables are set
+			// for builds that honour the content variant.
+			env.put("OPENCODE_CONFIG", configFile.toString());
 			env.put("OPENCODE_CONFIG_CONTENT", configContent);
 		}
 

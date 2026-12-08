@@ -40,7 +40,10 @@ class FactoryCliTest {
 		Renderer renderer = new Renderer(new PrintStream(this.out, true, StandardCharsets.UTF_8),
 				new PrintStream(this.err, true, StandardCharsets.UTF_8));
 		this.cli = new FactoryCli(new CommandParser(), new WorktreeManager(),
-				new GateConfigLoader(properties), new GateRunner(), renderer);
+				new GateConfigLoader(properties), new GateRunner(), renderer,
+				(repo, events) -> {
+					throw new com.mydeveloperplanet.aifactory.FactoryException("no REPL in this test");
+				}, properties);
 	}
 
 	@Test

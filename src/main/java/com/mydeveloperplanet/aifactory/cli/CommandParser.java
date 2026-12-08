@@ -4,7 +4,9 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.OptionalInt;
 
 import com.mydeveloperplanet.aifactory.domain.RunId;
 import org.springframework.stereotype.Component;
@@ -18,10 +20,11 @@ import org.springframework.stereotype.Component;
 public class CommandParser {
 
 	public static final String USAGE = """
-			AI Factory — M0 skeleton
+			AI Factory — M2 plan loop
 
 			Usage:
 			  factory --repo <path> [check]
+			  factory --repo <path> run [<request>]        start the interactive plan loop
 			  factory --repo <path> worktree create [--run <runId>]
 			  factory --repo <path> discard <runId>
 			  factory --repo <path> gate [--worktree <path>] [--run <runId>] [--attempt <n>]
@@ -34,6 +37,7 @@ public class CommandParser {
 
 			Commands:
 			  check              validate the repository and show .factory.yml settings (default)
+			  run                create a run worktree and open the REPL (M2: intake + plan loop)
 			  worktree create    create branch factory/<runId> in a sibling worktree
 			  discard <runId>    remove the run's worktree and branch
 			  gate               run the configured gate; --run picks the run's worktree and log
@@ -44,6 +48,20 @@ public class CommandParser {
 			  gate: ./mvnw -q verify
 			  setup: ./mvnw -q -DskipTests install
 			  timeout: 900s
+			""";
+
+	public static final String REPL_USAGE = """
+			Commands:
+			  <text>                     feedback for the current gate; while planning it is steered
+			  /start                     accept the interpreted request and begin planning
+			  /approve [--force]         accept the plan; refused while open questions remain
+			  /comment <text>            explicit feedback (drives a plan revision)
+			  /show <artifact> [n]       plan | request | log | brief
+			  /status                    show the run's state
+			  /gate /pause /resume       later milestones
+			  /abort                     end the run, leaving the worktree in place
+			  /help                      this vocabulary
+			  /quit                      exit; the worktree is left in place
 			""";
 
 	public CliCommand parse(String... args) {
@@ -104,6 +122,13 @@ public class CommandParser {
 				reject("check", worktree, runId, attempt);
 				yield new CliCommand.Check(requireRepo(repo));
 			}
+			case "run" -> {
+				reject("run", worktree, runId, attempt);
+				String request = (positionals.size() <= 1) ? ""
+						: String.join(" ", positionals.subList(1, positionals.size())).strip();
+				yield new CliCommand.Run(requireRepo(repo),
+						request.isEmpty() ? Optional.empty() : Optional.of(request));
+			}
 			case "worktree" -> {
 				if (positionals.size() != 2 || !"create".equals(positionals.get(1))) {
 					throw new CliUsageException(
@@ -136,6 +161,83 @@ public class CommandParser {
 			}
 			default -> throw new CliUsageException("unknown command: " + command);
 		};
+	}
+
+	/**
+	 * Parse one REPL line. Plain text is feedback by construction (D6); only a line
+	 * starting with {@code /} can approve or change phase.
+	 */
+	public ReplCommand parseRepl(String line) {
+		String trimmed = (line == null) ? "" : line.strip();
+		if (trimmed.isEmpty()) {
+			return new ReplCommand.Blank();
+		}
+		if (!trimmed.startsWith("/")) {
+			return new ReplCommand.Feedback(trimmed);
+		}
+		String[] parts = trimmed.split("\\s+", 2);
+		String command = parts[0];
+		String rest = (parts.length == 1) ? "" : parts[1].strip();
+		return switch (command) {
+			case "/start" -> noArgs(command, rest, new ReplCommand.Start());
+			case "/approve" -> approve(rest);
+			case "/comment" -> {
+				if (rest.isEmpty()) {
+					throw new CliUsageException("/comment requires feedback text");
+				}
+				yield new ReplCommand.Comment(rest);
+			}
+			case "/show" -> show(rest);
+			case "/status" -> noArgs(command, rest, new ReplCommand.Status());
+			case "/gate" -> noArgs(command, rest, new ReplCommand.Gate());
+			case "/pause" -> noArgs(command, rest, new ReplCommand.Pause());
+			case "/resume" -> noArgs(command, rest, new ReplCommand.Resume());
+			case "/abort" -> noArgs(command, rest, new ReplCommand.Abort());
+			case "/help", "/?" -> noArgs(command, rest, new ReplCommand.Help());
+			case "/quit", "/exit" -> noArgs(command, rest, new ReplCommand.Quit());
+			default -> throw new CliUsageException("unknown command: " + command + " (try /help)");
+		};
+	}
+
+	private static ReplCommand approve(String rest) {
+		if (rest.isEmpty()) {
+			return new ReplCommand.Approve(false);
+		}
+		if ("--force".equals(rest)) {
+			return new ReplCommand.Approve(true);
+		}
+		throw new CliUsageException("usage: /approve [--force]");
+	}
+
+	private static ReplCommand show(String rest) {
+		if (rest.isEmpty()) {
+			throw new CliUsageException("usage: /show <plan|request|log|brief> [n]");
+		}
+		String[] parts = rest.split("\\s+");
+		if (parts.length > 2) {
+			throw new CliUsageException("usage: /show <plan|request|log|brief> [n]");
+		}
+		OptionalInt index = OptionalInt.empty();
+		if (parts.length == 2) {
+			try {
+				int parsed = Integer.parseInt(parts[1]);
+				if (parsed < 0) {
+					throw new NumberFormatException("negative");
+				}
+				index = OptionalInt.of(parsed);
+			}
+			catch (NumberFormatException ex) {
+				throw new CliUsageException("/show index must be a non-negative integer");
+			}
+		}
+		return new ReplCommand.Show(parts[0].toLowerCase(Locale.ROOT), index);
+	}
+
+	private static <T extends ReplCommand> T noArgs(String command, String rest, T result) {
+		if (!rest.isEmpty()) {
+			throw new CliUsageException(command + " takes no arguments");
+		}
+		return result;
 	}
 
 	private static String value(String[] args, int index, String option) {

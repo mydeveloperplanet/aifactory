@@ -1,14 +1,15 @@
-# AI Factory — M0 skeleton
+# AI Factory — M2 plan loop
 
 A CLI that drives an AI implementation workflow inside a disposable git worktree. This
-milestone covers only the skeleton: argument validation, worktree lifecycle, `.factory.yml`
-parsing and the gate runner. OpenCode, the REPL and the plan/implement/review loops arrive in
-later milestones (see `docs/design.md` §12).
+milestone adds the interactive plan loop on top of the M0/M1 skeleton: intake, an anchored
+`plan.md`, `/approve`/`/comment`, the open-questions gate, commits and `state.json`. The
+implement, review and durability loops arrive in later milestones (see `docs/design.md` §12).
 
 ## Requirements
 
 - JDK 25
 - git 2.30+
+- OpenCode 2.4.5 on `PATH` (or an attach URL)
 - Maven is provided by the wrapper, so Maven does not have to be installed
 
 ## Build
@@ -26,6 +27,8 @@ The executable jar is `target/aifactory-0.0.1-SNAPSHOT.jar`.
 alias factory='java -jar target/aifactory-0.0.1-SNAPSHOT.jar'
 
 factory --repo /data/repos/foo                                   # check (default command)
+factory --repo /data/repos/foo run                               # open the plan loop
+factory --repo /data/repos/foo run "Add project management"      # ... with an opening request
 factory --repo /data/repos/foo worktree create --run 7f3a1c      # branch factory/7f3a1c
 factory --repo /data/repos/foo setup --run 7f3a1c                # run setup once in the worktree
 factory --repo /data/repos/foo gate --run 7f3a1c --attempt 1     # run the gate
@@ -34,8 +37,59 @@ factory --repo /data/repos/foo discard 7f3a1c                    # remove worktr
 
 Exit codes: `0` success, `1` repository/gate failure, `2` usage error.
 
-`check`, `worktree create` and `discard` operate on the target repository; `gate` and `setup`
-run inside the run's worktree, selected by `--run` or `--worktree`.
+`check`, `worktree create`, `discard` and `run` operate on the target repository; `gate` and
+`setup` run inside the run's worktree, selected by `--run` or `--worktree`.
+
+## The plan loop
+
+`run` refuses a dirty target, creates the sibling worktree, starts OpenCode and opens a REPL.
+Anything starting with `/` is a command; every other line is feedback (design D6).
+
+```
+factory> Add project management with archive support
+factory> /start
+factory> /show plan
+factory> /comment Q1: archive is a status flag, not a soft delete
+factory> /approve
+```
+
+| Command | Effect |
+|---|---|
+| *(plain text)* | Feedback for the current gate. While a phase is running it is steered into the live session (`delivery: steer`). |
+| `/start` | Accept the interpreted `RunRequest` and begin planning. |
+| `/approve [--force]` | Accept the plan. Refused while `## Open questions` is non-empty or an active step has no acceptance criterion (`--force` does not override the plan's open questions). |
+| `/comment <text>` | Explicit feedback; drives a plan revision with stable step ids. |
+| `/show plan \| request \| log \| brief [n]` | Print an artifact. Without `n`, `/show brief` prints the latest brief. |
+| `/status` | One table: run, repo, worktree, branch, phase, request, plan revision, model, updated. |
+| `/gate`, `/pause`, `/resume` | Later milestones; the REPL says so instead of pretending. |
+| `/abort` | End the run, leaving the worktree and transcript in place. |
+| `/help`, `/quit` | Vocabulary / exit. |
+
+The REPL reads stdin on the calling thread while the planner runs on a virtual thread, so
+typing during planning steers the session instead of blocking behind the prompt. The run
+stops in `IMPLEMENTING` after approval; M3 starts the implementation loop from there.
+
+## Artifacts
+
+Committed under `docs/factory/<runId>/`:
+
+| File | Contents |
+|---|---|
+| `request.md` | Verbatim request, any correction, and the planner's interpretation. |
+| `plan.md` | The anchored plan (`S1…Sn`, acceptance criteria, open questions, assumptions). |
+| `feedback/plan-<n>.md` | The feedback that drove revision `n`. |
+
+Uncommitted under `.factory/`:
+
+| File | Contents |
+|---|---|
+| `state.json` | Atomic snapshot of run id, paths, phase, step, attempts, request, revision, sessions and feedback counts. |
+| `transcript.log` | Append-only human transcript (`/show log`). |
+| `briefs/` | The exact prompt sent to the planner for each intake/plan/revision. |
+| `opencode.json` | The planner/implementer/reviewer agent profiles passed to OpenCode. |
+| `xdg/`, `permissions.log`, `opencode-serve.log` | OpenCode data/state/cache and local audit logs. |
+
+Nothing is written to `$HOME`; OpenCode's XDG directories are pinned under the worktree.
 
 ## `.factory.yml`
 
@@ -60,18 +114,40 @@ process tree is killed.
 - Gate logs are written to `docs/factory/<runId>/gate-<n>.log` (part of the run's committed
   record in later milestones); setup logs stay in the uncommitted `.factory/`.
 - `discard` only removes worktrees registered with git, and only deletes the run's branch.
+- Planning never renumbers steps: a revision may add steps or mark one `~~S4~~ (dropped)`, but
+  a missing id is a format error and the old plan is kept.
+- The engine, not the model, decides transitions: the planner only produces text, and the
+  factory parses and gates it.
 
 ## Commits
 
-`CommitService` creates commits with the required trailers and verifies them afterwards:
+Plan-loop commits use the initial-request subjects and the required trailers:
 
 ```
-S3: add Project entity and migration
+request: Add project management
 
 Factory-Run: 7f3a1c
-Phase: implement
-Step: S3
+Phase: intake
+Step: request
 ```
+
+```
+plan: initial
+plan: revision 1
+```
+
+`CommitService` verifies the trailers afterwards and allows the empty commits used by request
+and plan artifacts.
+
+## OpenCode notes
+
+OpenCode 2.4.5 is pinned: `OpenCodeSessionGateway` verifies the server version at startup.
+Profiles live in `config/AgentProfiles.java` and are written to `.factory/opencode.json`
+(passed via `OPENCODE_CONFIG`; `OPENCODE_CONFIG_CONTENT` is also set). The planner is
+read-only; the implementer and reviewer are defined for later milestones.
+
+Set `factory.opencode.attach-url` (and `OPENCODE_PASSWORD`) to attach to an existing server
+instead of spawning one.
 
 ## Note on the run id
 
