@@ -1,9 +1,10 @@
-# AI Factory — M2 plan loop
+# AI Factory — M3 implement loop
 
 A CLI that drives an AI implementation workflow inside a disposable git worktree. This
-milestone adds the interactive plan loop on top of the M0/M1 skeleton: intake, an anchored
-`plan.md`, `/approve`/`/comment`, the open-questions gate, commits and `state.json`. The
-implement, review and durability loops arrive in later milestones (see `docs/design.md` §12).
+milestone adds the implement loop on top of M0–M2: one prompt per plan step, per-step
+commits with trailers, gate execution, bounded fix retries, implementation feedback files,
+and steering during live sessions. The review and durability loops arrive in later
+milestones (see `docs/design.md` §12).
 
 ## Requirements
 
@@ -57,17 +58,26 @@ factory> /approve
 |---|---|
 | *(plain text)* | Feedback for the current gate. While a phase is running it is steered into the live session (`delivery: steer`). |
 | `/start` | Accept the interpreted `RunRequest` and begin planning. |
-| `/approve [--force]` | Accept the plan. Refused while `## Open questions` is non-empty or an active step has no acceptance criterion (`--force` does not override the plan's open questions). |
-| `/comment <text>` | Explicit feedback; drives a plan revision with stable step ids. |
-| `/show plan \| request \| log \| brief [n]` | Print an artifact. Without `n`, `/show brief` prints the latest brief. |
-| `/status` | One table: run, repo, worktree, branch, phase, request, plan revision, model, updated. |
-| `/gate`, `/pause`, `/resume` | Later milestones; the REPL says so instead of pretending. |
+| `/approve [--force]` | Accept the plan or implementation. Plan approval is refused while `## Open questions` is non-empty or an active step has no acceptance criterion (`--force` does not override the plan's open questions). Implementation approval marks the run ready for manual review (M4 review loop comes later). |
+| `/comment <text>` | Explicit feedback; drives a plan revision or an implementation fix+gate pass. |
+| `/show plan \| request \| log \| brief [n] \| gate [n] \| diff` | Print an artifact. `/show gate` prints the latest gate log; `/show diff` prints the worktree `git diff`. |
+| `/status` | One table: run, repo, worktree, branch, phase, step, attempt, request, plan revision, model, updated. |
+| `/gate` | Run the configured gate now and record the log. |
+| `/pause`, `/resume` | Later milestones; the REPL says so instead of pretending. |
 | `/abort` | End the run, leaving the worktree and transcript in place. |
 | `/help`, `/quit` | Vocabulary / exit. |
 
-The REPL reads stdin on the calling thread while the planner runs on a virtual thread, so
-typing during planning steers the session instead of blocking behind the prompt. The run
-stops in `IMPLEMENTING` after approval; M3 starts the implementation loop from there.
+The REPL reads stdin on the calling thread while a worker runs on a virtual thread, so
+typing during planning/implementation steers the active session instead of blocking behind
+the prompt.
+
+After plan approval the factory runs the implement loop: it prompts the implementer once per
+active step (`S1…Sn`), records a step commit with factory trailers, then runs the configured
+gate. A red gate feeds the failing output back to the implementer and retries up to
+`factory.attempts.implement` times; after the limit the run moves to `FAILED` and leaves the
+worktree/logs intact. A green (or skipped/no-gate) result moves the run to
+`IMPLEMENT_REVIEW`; `/comment` records feedback and triggers a fix+gate pass, `/approve`
+marks the implementation ready for manual review/merge (the M4 reviewer loop is next).
 
 ## Artifacts
 
@@ -77,7 +87,9 @@ Committed under `docs/factory/<runId>/`:
 |---|---|
 | `request.md` | Verbatim request, any correction, and the planner's interpretation. |
 | `plan.md` | The anchored plan (`S1…Sn`, acceptance criteria, open questions, assumptions). |
-| `feedback/plan-<n>.md` | The feedback that drove revision `n`. |
+| `feedback/plan-<n>.md` | The feedback that drove plan revision `n`. |
+| `feedback/implement-<n>.md` / `feedback/implement-gate-<n>.md` | Implementation review feedback or gate-failure feedback used for a fix pass. |
+| `gate-<n>.log` | Gate command, exit code, duration and tail output for attempt `n`. |
 
 Uncommitted under `.factory/`:
 
@@ -121,23 +133,23 @@ process tree is killed.
 
 ## Commits
 
-Plan-loop commits use the initial-request subjects and the required trailers:
+Commits use descriptive subjects and required trailers:
 
 ```
-request: Add project management
+S1: Project entity and migration
 
 Factory-Run: 7f3a1c
-Phase: intake
-Step: request
+Phase: implement
+Step: S1
 ```
 
-```
-plan: initial
-plan: revision 1
-```
+Plan/intake commits use `request: ...`, `plan: initial`, `plan: revision <n>`.
+Gate/fix records use `gate: attempt <n>` and `fix: gate attempt <n>`.
 
-`CommitService` verifies the trailers afterwards and allows the empty commits used by request
-and plan artifacts.
+`CommitService` verifies trailers after commit. For M3 the factory owns step commits
+(deterministic/safe): after each implementer prompt it records the step commit with
+trailers (including an explicit empty commit when a step produces no file changes) so
+step boundaries remain auditable and resumable.
 
 ## OpenCode notes
 

@@ -28,6 +28,8 @@ public record RunState(
 
 	public static final String PLANNER_SESSION = "plan";
 
+	public static final String IMPLEMENTER_SESSION = "implement";
+
 	public RunState {
 		Objects.requireNonNull(run, "run");
 		Objects.requireNonNull(phase, "phase");
@@ -82,6 +84,11 @@ public record RunState(
 
 	public int feedbackCount(String phase) {
 		return this.feedbackCounts.getOrDefault(phase, 0);
+	}
+
+	public RunState attempt(int nextAttempt) {
+		return new RunState(this.run, this.phase, this.step, nextAttempt, this.request, this.planRevision, this.sessions,
+				this.feedbackCounts, Instant.now());
 	}
 
 	public RunState touched() {

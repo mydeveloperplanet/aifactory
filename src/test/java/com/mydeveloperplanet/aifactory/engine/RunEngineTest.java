@@ -149,17 +149,23 @@ class RunEngineTest {
 	}
 
 	@Test
-	void approvalMovesTheRunIntoImplementation() {
+	void approvalMovesTheRunIntoImplementationAndRunsSteps() throws Exception {
 		EngineFixture run = start();
 		run.gateway.replies.add(REQUEST_REPLY);
 		run.engine.request("Please add project management to the portal");
 		run.gateway.replies.add(PLAN);
 		run.engine.start();
+		Files.writeString(run.worktree.resolve(".factory.yml"), "gate: exit 0\n");
 
+		run.gateway.replies.add("implemented S1");
+		run.gateway.replies.add("implemented S2");
 		run.engine.approve(false);
 
-		assertThat(run.engine.state().phase()).isEqualTo(Phase.IMPLEMENTING);
+		assertThat(run.engine.state().phase()).isEqualTo(Phase.IMPLEMENT_REVIEW);
 		assertThat(run.infos).anySatisfy((info) -> assertThat(info).contains("plan approved"));
+		assertThat(git(run.worktree, "log", "--format=%s")).contains("S1: Project entity", "S2: REST endpoints");
+		assertThat(run.gateway.prompts.stream().filter((p) -> p.contains("CURRENT STEP (1 of 2)"))).hasSize(1);
+		assertThat(run.gateway.prompts.stream().filter((p) -> p.contains("CURRENT STEP (2 of 2)"))).hasSize(1);
 	}
 
 	@Test
@@ -223,10 +229,140 @@ class RunEngineTest {
 		run.engine.request("Please add project management to the portal");
 		run.gateway.replies.add(PLAN);
 		run.engine.start();
+		Files.writeString(run.worktree.resolve(".factory.yml"), "gate: exit 0\n");
+		run.gateway.replies.add("implemented S1");
+		run.gateway.replies.add("implemented S2");
 		run.engine.approve(false);
 
 		String state = Files.readString(run.run.factoryDir().resolve("state.json"));
-		assertThat(state).contains("\"phase\":\"IMPLEMENTING\"", "\"runId\":\"abc123\"");
+		assertThat(state).contains("\"phase\":\"IMPLEMENT_REVIEW\"", "\"runId\":\"abc123\"");
+	}
+
+	@Test
+	void gateFailureTriggersFixPromptAndRetries() throws Exception {
+		EngineFixture run = start();
+		Files.writeString(run.worktree.resolve(".factory.yml"), "gate: test -f fixed.txt\n");
+		run.gateway.replies.add(REQUEST_REPLY);
+		run.engine.request("Please add project management to the portal");
+		run.gateway.replies.add(PLAN);
+		run.engine.start();
+
+		run.gateway.replies.add("implemented S1");
+		run.gateway.replies.add("implemented S2");
+		// fix attempt 1 will be prompted; fake gateway reply consumed as prompt response
+		run.gateway.onPrompt("CURRENT STEP", (prompt, count) -> {
+			// simulate agent changes so step commit has content when appropriate
+			if (prompt.contains("CURRENT STEP (1 of 2)")) {
+				write(run.worktree.resolve("s1.txt"), "s1");
+			}
+			if (prompt.contains("CURRENT STEP (2 of 2)")) {
+				write(run.worktree.resolve("s2.txt"), "s2");
+			}
+			return "ok";
+		});
+		run.gateway.onPrompt("The previous implementation did not pass review/gate", (prompt, count) -> {
+			write(run.worktree.resolve("fixed.txt"), "fixed");
+			return "fixed";
+		});
+		run.engine.approve(false);
+
+		assertThat(run.engine.state().phase()).isEqualTo(Phase.IMPLEMENT_REVIEW);
+		assertThat(run.engine.state().attempt()).isEqualTo(2);
+		assertThat(run.gateway.prompts.stream().anyMatch((p) -> p.contains("The previous implementation did not pass review/gate"))).isTrue();
+		assertThat(run.run.artifacts().resolve("gate-1.log")).exists();
+		assertThat(git(run.worktree, "log", "--format=%s")).contains("gate: attempt 1");
+	}
+
+	@Test
+	void gateFailureExhaustsAttemptsAndFails() throws Exception {
+		EngineFixture run = start();
+		Files.writeString(run.worktree.resolve(".factory.yml"), "gate: exit 1\n");
+		run.gateway.replies.add(REQUEST_REPLY);
+		run.engine.request("Please add project management to the portal");
+		run.gateway.replies.add(PLAN);
+		run.engine.start();
+		run.gateway.defaultReply = "ok";
+		run.engine.approve(false);
+
+		assertThat(run.engine.state().phase()).isEqualTo(Phase.FAILED);
+		assertThat(run.warnings).anySatisfy((w) -> assertThat(w).contains("gate failed after"));
+		assertThat(run.run.artifacts().resolve("gate-3.log")).exists();
+	}
+
+	@Test
+	void implementReviewCommentRunsFixAndGate() throws Exception {
+		EngineFixture run = start();
+		Files.writeString(run.worktree.resolve(".factory.yml"), "gate: test -f fixed.txt\n");
+		run.gateway.replies.add(REQUEST_REPLY);
+		run.engine.request("Please add project management to the portal");
+		run.gateway.replies.add(PLAN);
+		run.engine.start();
+		run.gateway.onPrompt("CURRENT STEP", (prompt, count) -> {
+			if (prompt.contains("CURRENT STEP (1 of 2)")) write(run.worktree.resolve("s1.txt"), "s1");
+			if (prompt.contains("CURRENT STEP (2 of 2)")) write(run.worktree.resolve("s2.txt"), "s2");
+			return "ok";
+		});
+		run.gateway.onPrompt("The previous implementation did not pass review/gate", (prompt, count) -> {
+			write(run.worktree.resolve("fixed.txt"), "fixed");
+			return "fixed";
+		});
+		// first approve: gate fails, fix makes it pass
+		run.engine.approve(false);
+		assertThat(run.engine.state().phase()).isEqualTo(Phase.IMPLEMENT_REVIEW);
+
+		// now simulate review comment after manual change/gate red by forcing a red gate; easiest: make gate fail by removing fixed
+		Files.deleteIfExists(run.worktree.resolve("fixed.txt"));
+		Files.writeString(run.worktree.resolve(".factory.yml"), "gate: test -f fixed2.txt\n");
+		run.engine.runGateNow();
+		assertThat(run.engine.state().phase()).isEqualTo(Phase.IMPLEMENT_REVIEW);
+		// comment should write feedback and run fix loop
+		run.gateway.onPrompt("FEEDBACK (feedback/implement-", (prompt, count) -> {
+			write(run.worktree.resolve("fixed2.txt"), "fixed2");
+			return "fixed2";
+		});
+		run.engine.feedback("please fix the missing file");
+		assertThat(run.engine.state().phase()).isEqualTo(Phase.IMPLEMENT_REVIEW);
+		assertThat(run.run.artifacts().resolve("feedback/implement-3.md")).exists();
+		assertThat(Files.readString(run.run.artifacts().resolve("feedback/implement-2.md"))).contains("please fix the missing file");
+	}
+
+	@Test
+	void runGateNowRecordsResult() throws Exception {
+		EngineFixture run = start();
+		run.gateway.replies.add(REQUEST_REPLY);
+		run.engine.request("Please add project management to the portal");
+		run.gateway.replies.add(PLAN);
+		run.engine.start();
+		Files.writeString(run.worktree.resolve(".factory.yml"), "gate: echo hello\n");
+		run.gateway.onPrompt("CURRENT STEP", (prompt, count) -> { write(run.worktree.resolve("s" + count + ".txt"), "x"); return "ok"; });
+		run.engine.approve(false);
+		// after approve it already ran gate; run again
+		run.engine.runGateNow();
+		assertThat(run.run.artifacts().resolve("gate-2.log")).exists();
+	}
+
+	@Test
+	void steerDuringImplementationUsesImplementerSession() throws Exception {
+		EngineFixture run = start();
+		run.gateway.replies.add(REQUEST_REPLY);
+		run.engine.request("Please add project management to the portal");
+		run.gateway.replies.add(PLAN);
+		run.engine.start();
+		Files.writeString(run.worktree.resolve(".factory.yml"), "gate: exit 0\n");
+		run.gateway.defaultReply = "ok";
+		run.engine.approve(false);
+		// after completion busy false; steer should still use implementer session name when phase is implement review? phase is IMPLEMENT_REVIEW
+		run.engine.steer("please keep naming consistent");
+		assertThat(run.gateway.steered).contains("please keep naming consistent");
+	}
+
+	private static void write(Path file, String content) {
+		try {
+			Files.writeString(file, content);
+		}
+		catch (IOException ex) {
+			throw new RuntimeException(ex);
+		}
 	}
 
 	private EngineFixture start() {
@@ -282,6 +418,10 @@ class RunEngineTest {
 
 		private final List<String> steered = new ArrayList<>();
 
+		private final List<java.util.function.BiFunction<String, Integer, String>> handlers = new ArrayList<>();
+
+		private String defaultReply;
+
 		@Override
 		public String openSession(String title, String agent, String model, Path directory) {
 			return "ses_1";
@@ -290,10 +430,23 @@ class RunEngineTest {
 		@Override
 		public String prompt(String sessionId, String text, java.time.Duration timeout) {
 			this.prompts.add(text);
-			if (this.replies.isEmpty()) {
-				throw new AssertionError("no fake reply queued for prompt: " + text);
+			for (var handler : this.handlers) {
+				String result = handler.apply(text, this.prompts.size());
+				if (result != null) {
+					return result;
+				}
 			}
-			return this.replies.removeFirst();
+			if (!this.replies.isEmpty()) {
+				return this.replies.removeFirst();
+			}
+			if (this.defaultReply != null) {
+				return this.defaultReply;
+			}
+			throw new AssertionError("no fake reply queued for prompt: " + text);
+		}
+
+		void onPrompt(String contains, java.util.function.BiFunction<String, Integer, String> fn) {
+			this.handlers.add((text, count) -> text.contains(contains) ? fn.apply(text, count) : null);
 		}
 
 		@Override

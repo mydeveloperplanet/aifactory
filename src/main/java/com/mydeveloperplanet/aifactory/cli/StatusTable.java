@@ -21,15 +21,41 @@ public final class StatusTable {
 		line(table, "worktree", state.run().worktree().toString());
 		line(table, "branch", state.run().branch());
 		line(table, "phase", state.phase().name() + (busy ? " (running)" : ""));
+		if (state.step() != null && !state.step().isBlank()) {
+			String step = state.step();
+			if (plan.isPresent()) {
+				int total = plan.get().activeSteps().size();
+				int index = indexOf(plan.get(), state.step());
+				if (index > 0 && total > 0) {
+					step = state.step() + " of " + total;
+				}
+			}
+			line(table, "step", step);
+		}
+		if (state.attempt() > 0) {
+			line(table, "attempt", "implement " + state.attempt() + "/" + properties.attempts().implement());
+		}
 		state.request().ifPresent((request) -> line(table, "request", request.title()));
 		plan.ifPresentOrElse((current) -> {
 			line(table, "plan", "revision " + state.planRevision() + " — " + current.activeSteps().size() + " steps ("
 					+ ids(current) + "), " + current.openQuestions().size() + " open question(s)");
 		}, () -> line(table, "plan", "(none yet)"));
-		line(table, "model", "plan " + properties.models().plan());
+		line(table, "model", "plan " + properties.models().plan() + "  implement " + properties.models().implement()
+				+ "  review " + properties.models().review());
 		line(table, "elapsed", elapsed(state.run().createdAt()));
 		line(table, "updated", state.updatedAt().toString());
 		return table.toString();
+	}
+
+	private static int indexOf(Plan plan, String stepId) {
+		int i = 1;
+		for (var step : plan.activeSteps()) {
+			if (step.id().equals(stepId)) {
+				return i;
+			}
+			i++;
+		}
+		return -1;
 	}
 
 	private static String elapsed(Instant createdAt) {

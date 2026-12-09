@@ -20,11 +20,11 @@ import org.springframework.stereotype.Component;
 public class CommandParser {
 
 	public static final String USAGE = """
-			AI Factory — M2 plan loop
+			AI Factory — M3 implement loop
 
 			Usage:
 			  factory --repo <path> [check]
-			  factory --repo <path> run [<request>]        start the interactive plan loop
+			  factory --repo <path> run [<request>]        start the interactive plan/implement loop
 			  factory --repo <path> worktree create [--run <runId>]
 			  factory --repo <path> discard <runId>
 			  factory --repo <path> gate [--worktree <path>] [--run <runId>] [--attempt <n>]
@@ -54,11 +54,12 @@ public class CommandParser {
 			Commands:
 			  <text>                     feedback for the current gate; while planning it is steered
 			  /start                     accept the interpreted request and begin planning
-			  /approve [--force]         accept the plan; refused while open questions remain
+			  /approve [--force]         accept the plan/implementation (plan approval refuses open questions)
 			  /comment <text>            explicit feedback (drives a plan revision)
-			  /show <artifact> [n]       plan | request | log | brief
+			  /show <artifact> [n]       plan | request | log | brief | gate | diff
 			  /status                    show the run's state
-			  /gate /pause /resume       later milestones
+			  /gate                      run the configured gate now
+			  /pause /resume             later milestones
 			  /abort                     end the run, leaving the worktree in place
 			  /help                      this vocabulary
 			  /quit                      exit; the worktree is left in place

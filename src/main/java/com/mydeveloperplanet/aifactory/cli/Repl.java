@@ -188,7 +188,7 @@ public final class Repl {
 				return false;
 			}
 			case ReplCommand.Gate ignored -> {
-				this.renderer.warning("/gate arrives with the implement loop (M3)");
+				engine.runGateNow();
 				return false;
 			}
 			case ReplCommand.Pause ignored -> {
@@ -218,6 +218,73 @@ public final class Repl {
 		this.renderer.print(StatusTable.render(state, engine.plan(), this.properties, engine.busy()));
 	}
 
+	private void showDiff(RunState state) {
+		try {
+			java.util.List<String> command = java.util.List.of("git", "-C", state.run().worktree().toString(), "diff",
+					"--stat");
+			Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+			String out = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+			int exit = process.waitFor();
+			if (exit != 0) {
+				this.renderer.error("git diff failed: %s", out.strip());
+				return;
+			}
+			this.renderer.line("--- git diff --stat (worktree) ---");
+			if (out.isBlank()) {
+				this.renderer.line("(no working tree changes)");
+			}
+			else {
+				this.renderer.print(out);
+				if (!out.endsWith("\n")) {
+					this.renderer.blank();
+				}
+			}
+			Process diff = new ProcessBuilder(java.util.List.of("git", "-C", state.run().worktree().toString(), "diff"))
+				.redirectErrorStream(true).start();
+			String body = new String(diff.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+			diff.waitFor();
+			if (!body.isBlank()) {
+				this.renderer.line("--- git diff ---");
+				this.renderer.print(body);
+				if (!body.endsWith("\n")) {
+					this.renderer.blank();
+				}
+			}
+		}
+		catch (IOException | InterruptedException ex) {
+			if (ex instanceof InterruptedException) {
+				Thread.currentThread().interrupt();
+			}
+			this.renderer.error("cannot show diff: %s", ex.getMessage());
+		}
+	}
+
+	private static Path latestArtifact(Path directory, String prefix, String suffix, OptionalInt index) {
+		if (index.isPresent()) {
+			return directory.resolve(prefix + index.getAsInt() + suffix);
+		}
+		if (!Files.isDirectory(directory)) {
+			return null;
+		}
+		try (Stream<Path> files = Files.list(directory)) {
+			return files.filter(Files::isRegularFile)
+				.map(Path::getFileName)
+				.map(Path::toString)
+				.filter((name) -> name.startsWith(prefix) && name.endsWith(suffix))
+				.map((name) -> name.substring(prefix.length(), name.length() - suffix.length()))
+				.filter((n) -> n.matches("\\d+"))
+				.mapToInt(Integer::parseInt)
+				.max()
+				.stream()
+				.mapToObj((n) -> directory.resolve(prefix + n + suffix))
+				.findFirst()
+				.orElse(null);
+		}
+		catch (IOException ex) {
+			return null;
+		}
+	}
+
 	private void show(RunEngine engine, ReplCommand.Show show) {
 		RunState state = engine.state();
 		Path file;
@@ -226,13 +293,17 @@ public final class Repl {
 			case "request" -> file = state.run().artifacts().resolve("request.md");
 			case "log" -> file = state.run().factoryDir().resolve("transcript.log");
 			case "brief" -> file = brief(state, show.index());
-			case "diff", "review", "gate" -> {
-				this.renderer.warning("/show %s arrives with the implementation/review milestones",
-						show.artifact());
+			case "gate" -> file = latestArtifact(state.run().artifacts(), "gate-", ".log", show.index());
+			case "diff" -> {
+				showDiff(state);
+				return;
+			}
+			case "review" -> {
+				this.renderer.warning("/show review arrives with the review milestone (M4)");
 				return;
 			}
 			default -> {
-				this.renderer.warning("unknown artifact '%s'; try plan, request, log or brief", show.artifact());
+				this.renderer.warning("unknown artifact '%s'; try plan, request, log, brief, gate or diff", show.artifact());
 				return;
 			}
 		}

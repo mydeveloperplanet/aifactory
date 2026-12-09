@@ -1,6 +1,7 @@
 package com.mydeveloperplanet.aifactory.engine;
 
 import com.mydeveloperplanet.aifactory.domain.RunRequest;
+import com.mydeveloperplanet.aifactory.domain.Step;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -88,6 +89,65 @@ public final class PromptLibrary {
 			prompt.append("\nFEEDBACK TO ADDRESS\n").append(feedback.strip()).append("\n");
 		}
 		return prompt.toString();
+	}
+
+	public static String implementStep(RunRequest request, String requestMarkdown, String planMarkdown, Step step,
+			int index, int total) {
+		return """
+				You are the implementer for a software change. Implement exactly ONE plan step in the current worktree.
+				Do not start other steps. Do not renumber or rewrite plan step ids.
+				Make the smallest correct code changes for this step and leave the worktree ready for the factory to commit.
+
+				INTERPRETED REQUEST
+				%s
+
+				request.md
+				%s
+
+				plan.md
+				%s
+
+				CURRENT STEP (%d of %d)
+				- ID: %s
+				- Title: %s
+				- Acceptance: %s
+				- Files: %s
+
+				Rules:
+				- Work only on this step.
+				- Satisfy the acceptance criterion.
+				- Do not run destructive git commands.
+				- Do not commit; the factory records the step commit.
+				- When done, reply briefly with what changed.
+				""".formatted(request, requestMarkdown.strip(), planMarkdown.strip(), index, total, step.id(), step.title(),
+				step.acceptance(), step.files().isEmpty() ? "(not specified)" : String.join(", ", step.files()));
+	}
+
+	public static String fixImplementation(RunRequest request, String requestMarkdown, String planMarkdown,
+			String feedback, String feedbackPath, int attempt, int maxAttempts) {
+		return """
+				You are the implementer for a software change. The previous implementation did not pass review/gate.
+				Fix the issues in the current worktree. Do not renumber or rewrite plan step ids.
+
+				INTERPRETED REQUEST
+				%s
+
+				request.md
+				%s
+
+				plan.md
+				%s
+
+				FEEDBACK (%s), attempt %d of %d
+				%s
+
+				Rules:
+				- Fix only what is needed for the reported issue.
+				- Do not run destructive git commands.
+				- Do not commit; the factory records the fix commit if needed.
+				- When done, reply briefly with what changed.
+				""".formatted(request, requestMarkdown.strip(), planMarkdown.strip(), feedbackPath, attempt, maxAttempts,
+				feedback.strip());
 	}
 
 	public static RunRequest parseInterpretation(String reply, ObjectMapper mapper) {
