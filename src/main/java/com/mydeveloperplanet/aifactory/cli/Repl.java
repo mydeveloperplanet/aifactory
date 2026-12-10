@@ -294,16 +294,13 @@ public final class Repl {
 			case "log" -> file = state.run().factoryDir().resolve("transcript.log");
 			case "brief" -> file = brief(state, show.index());
 			case "gate" -> file = latestArtifact(state.run().artifacts(), "gate-", ".log", show.index());
+			case "review" -> file = latestArtifact(state.run().artifacts(), "review-", ".md", show.index());
 			case "diff" -> {
 				showDiff(state);
 				return;
 			}
-			case "review" -> {
-				this.renderer.warning("/show review arrives with the review milestone (M4)");
-				return;
-			}
 			default -> {
-				this.renderer.warning("unknown artifact '%s'; try plan, request, log, brief, gate or diff", show.artifact());
+				this.renderer.warning("unknown artifact '%s'; try plan, request, log, brief, gate, review or diff", show.artifact());
 				return;
 			}
 		}

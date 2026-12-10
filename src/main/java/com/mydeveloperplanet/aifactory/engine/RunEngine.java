@@ -12,16 +12,19 @@ import java.util.Optional;
 
 import com.mydeveloperplanet.aifactory.config.AgentProfiles;
 import com.mydeveloperplanet.aifactory.config.FactoryProperties;
+import com.mydeveloperplanet.aifactory.domain.Finding;
+import com.mydeveloperplanet.aifactory.domain.GateResult;
 import com.mydeveloperplanet.aifactory.domain.Phase;
 import com.mydeveloperplanet.aifactory.domain.Plan;
+import com.mydeveloperplanet.aifactory.domain.Review;
 import com.mydeveloperplanet.aifactory.domain.Run;
 import com.mydeveloperplanet.aifactory.domain.RunRequest;
 import com.mydeveloperplanet.aifactory.domain.Step;
 import com.mydeveloperplanet.aifactory.gate.GateConfig;
 import com.mydeveloperplanet.aifactory.gate.GateConfigLoader;
-import com.mydeveloperplanet.aifactory.domain.GateResult;
 import com.mydeveloperplanet.aifactory.gate.GateRunner;
 import com.mydeveloperplanet.aifactory.git.CommitService;
+import com.mydeveloperplanet.aifactory.git.DiffService;
 import com.mydeveloperplanet.aifactory.opencode.SessionGateway;
 import tools.jackson.databind.ObjectMapper;
 
@@ -54,6 +57,8 @@ public final class RunEngine implements AutoCloseable {
 
 	private final GateConfigLoader gateConfigs;
 
+	private final DiffService diffs;
+
 	private final Duration promptTimeout;
 
 	private final ObjectMapper mapper = new ObjectMapper();
@@ -61,6 +66,10 @@ public final class RunEngine implements AutoCloseable {
 	private RunState state;
 
 	private volatile Plan plan;
+
+	private volatile Review review;
+
+	private volatile GateResult lastGateResult;
 
 	private volatile boolean busy;
 
@@ -71,19 +80,26 @@ public final class RunEngine implements AutoCloseable {
 	public RunEngine(RunState initialState, RunStateStore store, SessionGateway sessions, CommitService commits,
 			FactoryProperties properties, PhaseScheduler scheduler, EngineEvents events, RunTranscript transcript) {
 		this(initialState, store, sessions, commits, properties, scheduler, events, transcript, new GateRunner(),
-				new GateConfigLoader(properties), DEFAULT_PROMPT_TIMEOUT);
+				new GateConfigLoader(properties), new DiffService(), DEFAULT_PROMPT_TIMEOUT);
 	}
 
 	public RunEngine(RunState initialState, RunStateStore store, SessionGateway sessions, CommitService commits,
 			FactoryProperties properties, PhaseScheduler scheduler, EngineEvents events, RunTranscript transcript,
 			Duration promptTimeout) {
 		this(initialState, store, sessions, commits, properties, scheduler, events, transcript, new GateRunner(),
-				new GateConfigLoader(properties), promptTimeout);
+				new GateConfigLoader(properties), new DiffService(), promptTimeout);
 	}
 
 	public RunEngine(RunState initialState, RunStateStore store, SessionGateway sessions, CommitService commits,
 			FactoryProperties properties, PhaseScheduler scheduler, EngineEvents events, RunTranscript transcript,
 			GateRunner gateRunner, GateConfigLoader gateConfigs, Duration promptTimeout) {
+		this(initialState, store, sessions, commits, properties, scheduler, events, transcript, gateRunner, gateConfigs,
+				new DiffService(), promptTimeout);
+	}
+
+	public RunEngine(RunState initialState, RunStateStore store, SessionGateway sessions, CommitService commits,
+			FactoryProperties properties, PhaseScheduler scheduler, EngineEvents events, RunTranscript transcript,
+			GateRunner gateRunner, GateConfigLoader gateConfigs, DiffService diffs, Duration promptTimeout) {
 		this.state = Objects.requireNonNull(initialState, "initialState");
 		this.store = Objects.requireNonNull(store, "store");
 		this.sessions = Objects.requireNonNull(sessions, "sessions");
@@ -94,6 +110,7 @@ public final class RunEngine implements AutoCloseable {
 		this.transcript = Objects.requireNonNull(transcript, "transcript");
 		this.gateRunner = Objects.requireNonNull(gateRunner, "gateRunner");
 		this.gateConfigs = Objects.requireNonNull(gateConfigs, "gateConfigs");
+		this.diffs = Objects.requireNonNull(diffs, "diffs");
 		this.promptTimeout = promptTimeout;
 		this.store.save(this.state);
 	}
@@ -110,6 +127,10 @@ public final class RunEngine implements AutoCloseable {
 
 	public Optional<Plan> plan() {
 		return Optional.ofNullable(this.plan);
+	}
+
+	public Optional<Review> review() {
+		return Optional.ofNullable(this.review);
 	}
 
 	public boolean busy() {
@@ -248,15 +269,40 @@ public final class RunEngine implements AutoCloseable {
 	}
 
 	private void approveImplementation(boolean force) {
+		if (force) {
+			this.events.info("--force noted; starting review anyway");
+		}
+		synchronized (this.lock) {
+			this.state = this.state.phase(Phase.REVIEWING).attempt(1);
+			persist();
+		}
+		this.transcript.append("engine", "implementation approved; starting review");
+		this.events.info("implementation approved; starting review");
+		beginReview();
+	}
+
+	private void approveReview(boolean force) {
+		Review currentReview = currentReview();
+		if (currentReview == null) {
+			this.events.warn("no review is available to approve");
+			return;
+		}
+		List<Finding> blockers = currentReview.blockers();
+		if (!blockers.isEmpty() && !force) {
+			this.events.warn("/approve refused: " + blockers.size() + " blocker finding(s) remain. Address them with /comment or use /approve --force.");
+			blockers.forEach((finding) -> this.events.warn("  " + finding.id() + " [" + finding.severity().name().toLowerCase(Locale.ROOT) + "] " + finding.title()));
+			return;
+		}
+		if (!blockers.isEmpty()) {
+			this.events.warn("--force used: approving despite " + blockers.size() + " open blocker(s)");
+			this.transcript.append("engine", "review approved with --force despite blockers");
+		}
 		synchronized (this.lock) {
 			this.state = this.state.phase(Phase.DONE);
 			persist();
 		}
-		this.transcript.append("engine", "implementation approved");
-		if (force) {
-			this.events.info("--force noted (no review blockers in M3)");
-		}
-		this.events.info("implementation approved. Review loop arrives in M4; the worktree is ready for your manual review/merge.");
+		this.transcript.append("engine", "review approved");
+		this.events.info("review approved; the worktree is ready for your merge/discard decision");
 	}
 
 	/** D16: steer text into the live session without waiting for it to finish. */
@@ -522,6 +568,7 @@ public final class RunEngine implements AutoCloseable {
 		GateConfig config = this.gateConfigs.load(run().worktree());
 		Path logFile = artifactPath("gate-" + attempt + ".log");
 		GateResult result = this.gateRunner.runGate(run().worktree(), config, logFile);
+		this.lastGateResult = result;
 		synchronized (this.lock) {
 			this.state = this.state.attempt(attempt);
 			persist();
@@ -681,6 +728,306 @@ public final class RunEngine implements AutoCloseable {
 			persist();
 		}
 		return session;
+	}
+
+	private void beginReview() {
+		this.busy = true;
+		this.scheduler.submit(() -> {
+			try {
+				runReviewPass();
+			}
+			catch (RuntimeException ex) {
+				failPhase("review failed: " + describe(ex));
+			}
+			finally {
+				this.busy = false;
+			}
+		});
+	}
+
+	private void runReviewPass() {
+		RunState current = state();
+		int revision = current.reviewRevision() + 1;
+		String sessionName = RunState.REVIEWER_SESSION_PREFIX + revision;
+		String session = this.sessions.openSession("review " + run().id().value() + " #" + revision,
+				AgentProfiles.REVIEWER, this.properties.models().review(), run().worktree());
+		synchronized (this.lock) {
+			this.state = this.state.session(sessionName, session).session(RunState.REVIEWER_SESSION_PREFIX + "current", session)
+					.phase(Phase.REVIEWING).attempt(1).reviewRevision(revision);
+			persist();
+		}
+		this.events.info("reviewing (pass " + revision + ")…");
+		String requestMarkdown = readOrBuildRequest(state().request().orElseThrow());
+		String diff = this.diffs.diffForReview(run().worktree());
+		String gateOutput = latestGateOutput();
+		String prompt = PromptLibrary.review(state().request().orElseThrow(), requestMarkdown, readArtifact("plan.md"),
+				diff, gateOutput, revision);
+		writeBrief("review-" + revision, prompt);
+		String reply = this.sessions.prompt(session, prompt, this.promptTimeout);
+		Review parsed = parseAndNormalizeReview(reply);
+		String markdown = ReviewMarkdown.render(revision, parsed, latestGateResult(), latestGateLogRelative());
+		writeArtifact("review-" + revision + ".md", markdown.endsWith("\n") ? markdown : markdown + "\n");
+		commit("review: pass " + revision, Phase.REVIEWING, "review-" + revision);
+		this.review = parsed;
+		synchronized (this.lock) {
+			this.state = this.state.phase(Phase.REVIEW_REVIEW);
+			persist();
+		}
+		this.transcript.append("engine", "review pass " + revision + " recorded");
+		this.events.info("review   " + revision + " — " + parsed.blockers().size() + " blocker(s), " + parsed.findings().size() + " finding(s)");
+		parsed.findings().forEach((f) -> this.events.info("  " + f.id() + " [" + f.severity().name().toLowerCase(Locale.ROOT) + "] " + f.title()));
+		if (parsed.hasBlockers()) {
+			this.events.warn("review has blockers; /comment to fix or /approve --force to override");
+		}
+		else {
+			this.events.info("review has no blockers; /approve to finish or /comment for changes");
+		}
+	}
+
+	private void reviseFromReview(String feedback) {
+		RunState current = state();
+		Review currentReview = currentReview();
+		if (currentReview == null) {
+			this.events.warn("no review is available to address");
+			return;
+		}
+		int feedbackIndex = current.feedbackCount("review") + 1;
+		String feedbackText = feedback;
+		Finding targeted = null;
+		MatcherRef ref = MatcherRef.parse(feedback);
+		if (ref != null) {
+			targeted = currentReview.finding(ref.id());
+			if (targeted == null) {
+				this.events.warn("unknown finding " + ref.id() + "; use /show review to see findings");
+				return;
+			}
+			feedbackText = "Finding " + targeted.id() + " [" + targeted.severity().name().toLowerCase(Locale.ROOT) + "] ("
+					+ (targeted.step().isBlank() ? "general" : targeted.step()) + ") — " + targeted.title() + "\n\n"
+					+ "Reviewer body:\n" + targeted.body().orElse("(none)") + "\n\n"
+					+ "User comment:\n" + ref.comment();
+		}
+		String originalFeedback = null;
+		boolean captured = false;
+		try {
+			originalFeedback = readArtifactOrNull("feedback/review-" + feedbackIndex + ".md");
+			captured = true;
+			String body = "# Review feedback " + feedbackIndex + "\n\n" + feedbackText.strip() + "\n";
+			writeArtifact("feedback/review-" + feedbackIndex + ".md", body);
+			commit("review: feedback " + feedbackIndex, Phase.REVIEWING, "feedback-" + feedbackIndex);
+			synchronized (this.lock) {
+				this.state = this.state.feedbackCount("review", feedbackIndex).phase(Phase.FIXING).attempt(1);
+				persist();
+			}
+			this.transcript.append("engine", "review feedback " + feedbackIndex);
+			this.events.info("review feedback recorded; fixing…");
+			final int index = feedbackIndex;
+			this.busy = true;
+			this.scheduler.submit(() -> {
+				try {
+					runReviewFixLoop("feedback/review-" + index + ".md", readArtifact("feedback/review-" + index + ".md"));
+				}
+				catch (RuntimeException ex) {
+					failPhase("review fix failed: " + describe(ex));
+				}
+				finally {
+					this.busy = false;
+				}
+			});
+		}
+		catch (RuntimeException ex) {
+			if (captured) {
+				try {
+					restoreArtifact("feedback/review-" + feedbackIndex + ".md", originalFeedback);
+				}
+				catch (RuntimeException restoreFailure) {
+					this.events.warn("could not restore feedback artifact: " + describe(restoreFailure));
+				}
+			}
+			this.events.warn("could not record review feedback: " + describe(ex));
+		}
+	}
+
+	private void runReviewFixLoop(String feedbackPath, String feedbackContent) {
+		int max = Math.max(1, this.properties.attempts().review());
+		int attempt = 1;
+		while (true) {
+			runReviewFixAttempt(attempt, max, feedbackPath, feedbackContent);
+			GateResult result = runAndCommitGate(attemptForReviewGate(attempt));
+			if (!result.success() && !result.skipped()) {
+				reportGate(result);
+				if (attempt >= max) {
+					failPhase("gate failed during review-fix after " + attempt + " attempt(s); leaving worktree for inspection");
+					return;
+				}
+				feedbackPath = "gate-" + attemptForReviewGate(attempt) + ".log";
+				feedbackContent = gateFeedback(result);
+				attempt++;
+				continue;
+			}
+			// gate green or skipped -> fresh review pass
+			runReviewPass();
+			return;
+		}
+	}
+
+	private void runReviewFixAttempt(int attempt, int max, String feedbackPath, String feedbackContent) {
+		synchronized (this.lock) {
+			this.state = this.state.phase(Phase.FIXING).attempt(attempt);
+			persist();
+		}
+		this.events.info("review-fix attempt " + attempt + "/" + max);
+		String session = implementerSession();
+		String requestMarkdown = readOrBuildRequest(state().request().orElseThrow());
+		Review current = currentReview();
+		String reviewMarkdown = (current == null) ? "(no review)" : ReviewMarkdown.render(state().reviewRevision(), current,
+				latestGateResult(), latestGateLogRelative());
+		String prompt = PromptLibrary.fixReviewFindings(state().request().orElseThrow(), requestMarkdown,
+				readArtifact("plan.md"), reviewMarkdown, feedbackContent, attempt, max);
+		writeBrief("review-fix-" + state().reviewRevision() + "-a" + attempt, prompt);
+		this.sessions.prompt(session, prompt, this.promptTimeout);
+		commitFixIfNeededForReview(attempt);
+	}
+
+	private void commitFixIfNeededForReview(int attempt) {
+		if (!hasUncommittedChanges()) {
+			return;
+		}
+		commit("fix: review attempt " + attempt, Phase.FIXING, "review-fix-" + attempt);
+	}
+
+	private int attemptForReviewGate(int fixAttempt) {
+		// keep gate logs monotonic across implementation + review-fix passes
+		return Math.max(nextGateAttempt(), state().feedbackCount("review") + fixAttempt);
+	}
+
+	private Review parseAndNormalizeReview(String reply) {
+		String markdown = PromptLibrary.stripFences(reply);
+		Review parsed = ReviewMarkdown.parse(markdown);
+		// normalize: ensure ids are sequential F1..Fn
+		List<Finding> normalized = new java.util.ArrayList<>();
+		for (int i = 0; i < parsed.findings().size(); i++) {
+			Finding f = parsed.findings().get(i);
+			String expected = "F" + (i + 1);
+			normalized.add(new Finding(expected, f.severity(), f.step(), f.title(), f.body()));
+		}
+		return new Review(parsed.verdict(), normalized, parsed.gateSummary());
+	}
+
+	private Review currentReview() {
+		if (this.review != null) {
+			return this.review;
+		}
+		int rev = state().reviewRevision();
+		if (rev <= 0) {
+			return null;
+		}
+		String markdown = readArtifactOrNull("review-" + rev + ".md");
+		if (markdown == null) {
+			return null;
+		}
+		try {
+			Review parsed = ReviewMarkdown.parse(markdown);
+			this.review = parsed;
+			return parsed;
+		}
+		catch (RuntimeException ex) {
+			return null;
+		}
+	}
+
+	private String latestGateOutput() {
+		GateResult result = latestGateResult();
+		if (result == null) {
+			return "(no gate run)";
+		}
+		StringBuilder sb = new StringBuilder();
+		sb.append(result.command()).append(" -> ").append(result.status()).append(" (exit ").append(result.exitCode()).append(")\n");
+		for (String line : result.tail()) {
+			sb.append(line).append('\n');
+		}
+		return sb.toString();
+	}
+
+	private GateResult latestGateResult() {
+		if (this.lastGateResult != null) {
+			return this.lastGateResult;
+		}
+		// reconstruct a lightweight view from the latest gate log if present
+		int n = latestGateNumber();
+		if (n <= 0) {
+			return null;
+		}
+		Path log = artifactPath("gate-" + n + ".log");
+		if (!Files.isRegularFile(log)) {
+			return null;
+		}
+		try {
+			List<String> lines = Files.readAllLines(log, StandardCharsets.UTF_8);
+			String command = "";
+			int exit = -1;
+			for (String line : lines) {
+				if (line.startsWith("command: ")) {
+					command = line.substring("command: ".length()).strip();
+				}
+				else if (line.startsWith("exit: ")) {
+					try { exit = Integer.parseInt(line.substring("exit: ".length()).strip()); } catch (NumberFormatException ignored) {}
+				}
+			}
+			List<String> tail = lines.size() > 50 ? lines.subList(lines.size() - 50, lines.size()) : lines;
+			return new GateResult(command, exit, Duration.ZERO, false, false, tail, Optional.of(log));
+		}
+		catch (IOException ex) {
+			return null;
+		}
+	}
+
+	private String latestGateLogRelative() {
+		int n = latestGateNumber();
+		if (n <= 0) {
+			return null;
+		}
+		Path file = artifactPath("gate-" + n + ".log");
+		if (!Files.isRegularFile(file)) {
+			return null;
+		}
+		Path rel = run().worktree().relativize(file);
+		return rel.toString().replace('\\', '/');
+	}
+
+	private int latestGateNumber() {
+		Path dir = run().artifacts();
+		if (!Files.isDirectory(dir)) {
+			return 0;
+		}
+		int best = 0;
+		try (var stream = Files.list(dir)) {
+			for (Path p : (Iterable<Path>) stream::iterator) {
+				String name = p.getFileName().toString();
+				if (name.startsWith("gate-") && name.endsWith(".log")) {
+					String mid = name.substring("gate-".length(), name.length() - ".log".length());
+					try {
+						int n = Integer.parseInt(mid);
+						if (n > best) best = n;
+					}
+					catch (NumberFormatException ignored) { }
+				}
+			}
+		}
+		catch (IOException ex) {
+			return best;
+		}
+		return best;
+	}
+
+	private record MatcherRef(String id, String comment) {
+		static MatcherRef parse(String feedback) {
+			if (feedback == null) return null;
+			java.util.regex.Matcher m = java.util.regex.Pattern.compile("^(F\\d+)\\s*:\\s*(.*)$", java.util.regex.Pattern.DOTALL).matcher(feedback.strip());
+			if (!m.matches()) return null;
+			String comment = m.group(2).strip();
+			if (comment.isEmpty()) return null;
+			return new MatcherRef(m.group(1).toUpperCase(Locale.ROOT), comment);
+		}
 	}
 
 	private void failPhase(String message) {

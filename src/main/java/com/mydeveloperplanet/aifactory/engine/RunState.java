@@ -22,6 +22,7 @@ public record RunState(
 		int attempt,
 		Optional<RunRequest> request,
 		int planRevision,
+		int reviewRevision,
 		Map<String, String> sessions,
 		Map<String, Integer> feedbackCounts,
 		Instant updatedAt) {
@@ -29,6 +30,8 @@ public record RunState(
 	public static final String PLANNER_SESSION = "plan";
 
 	public static final String IMPLEMENTER_SESSION = "implement";
+
+	public static final String REVIEWER_SESSION_PREFIX = "review-";
 
 	public RunState {
 		Objects.requireNonNull(run, "run");
@@ -41,41 +44,46 @@ public record RunState(
 	}
 
 	public static RunState start(Run run) {
-		return new RunState(run, Phase.INTAKE, "", 0, Optional.empty(), 0, Map.of(), Map.of(), Instant.now());
+		return new RunState(run, Phase.INTAKE, "", 0, Optional.empty(), 0, 0, Map.of(), Map.of(), Instant.now());
 	}
 
 	public RunState phase(Phase next) {
-		return new RunState(this.run, next, this.step, this.attempt, this.request, this.planRevision, this.sessions,
+		return new RunState(this.run, next, this.step, this.attempt, this.request, this.planRevision, this.reviewRevision, this.sessions,
 				this.feedbackCounts, Instant.now());
 	}
 
 	public RunState step(String nextStep) {
-		return new RunState(this.run, this.phase, nextStep, this.attempt, this.request, this.planRevision,
+		return new RunState(this.run, this.phase, nextStep, this.attempt, this.request, this.planRevision, this.reviewRevision,
 				this.sessions, this.feedbackCounts, Instant.now());
 	}
 
 	public RunState request(RunRequest next) {
-		return new RunState(this.run, this.phase, this.step, this.attempt, Optional.of(next), this.planRevision,
+		return new RunState(this.run, this.phase, this.step, this.attempt, Optional.of(next), this.planRevision, this.reviewRevision,
 				this.sessions, this.feedbackCounts, Instant.now());
 	}
 
 	public RunState planRevision(int revision) {
-		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, revision, this.sessions,
+		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, revision, this.reviewRevision, this.sessions,
 				this.feedbackCounts, Instant.now());
 	}
 
 	public RunState session(String name, String sessionId) {
 		Map<String, String> next = new LinkedHashMap<>(this.sessions);
 		next.put(name, sessionId);
-		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, next,
+		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, this.reviewRevision, next,
 				this.feedbackCounts, Instant.now());
 	}
 
 	public RunState feedbackCount(String phase, int count) {
 		Map<String, Integer> next = new LinkedHashMap<>(this.feedbackCounts);
 		next.put(phase, count);
-		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, this.sessions,
+		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, this.reviewRevision, this.sessions,
 				next, Instant.now());
+	}
+
+	public RunState reviewRevision(int revision) {
+		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, revision, this.sessions,
+				this.feedbackCounts, Instant.now());
 	}
 
 	public Optional<String> session(String name) {
@@ -87,12 +95,12 @@ public record RunState(
 	}
 
 	public RunState attempt(int nextAttempt) {
-		return new RunState(this.run, this.phase, this.step, nextAttempt, this.request, this.planRevision, this.sessions,
+		return new RunState(this.run, this.phase, this.step, nextAttempt, this.request, this.planRevision, this.reviewRevision, this.sessions,
 				this.feedbackCounts, Instant.now());
 	}
 
 	public RunState touched() {
-		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, this.sessions,
+		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, this.reviewRevision, this.sessions,
 				this.feedbackCounts, Instant.now());
 	}
 

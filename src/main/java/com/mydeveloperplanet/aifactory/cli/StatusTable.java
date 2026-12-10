@@ -33,13 +33,18 @@ public final class StatusTable {
 			line(table, "step", step);
 		}
 		if (state.attempt() > 0) {
-			line(table, "attempt", "implement " + state.attempt() + "/" + properties.attempts().implement());
+			String max = (state.phase().name().contains("REVIEW") || state.phase().name().contains("FIX"))
+					? String.valueOf(properties.attempts().review()) : String.valueOf(properties.attempts().implement());
+			line(table, "attempt", state.attempt() + "/" + max);
 		}
 		state.request().ifPresent((request) -> line(table, "request", request.title()));
 		plan.ifPresentOrElse((current) -> {
-			line(table, "plan", "revision " + state.planRevision() + " — " + current.activeSteps().size() + " steps ("
+				line(table, "plan", "revision " + state.planRevision() + " — " + current.activeSteps().size() + " steps ("
 					+ ids(current) + "), " + current.openQuestions().size() + " open question(s)");
 		}, () -> line(table, "plan", "(none yet)"));
+		if (state.reviewRevision() > 0) {
+			line(table, "review", "revision " + state.reviewRevision());
+		}
 		line(table, "model", "plan " + properties.models().plan() + "  implement " + properties.models().implement()
 				+ "  review " + properties.models().review());
 		line(table, "elapsed", elapsed(state.run().createdAt()));

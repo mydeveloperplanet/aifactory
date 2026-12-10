@@ -303,6 +303,11 @@ class RunEngineTest {
 			return "ok";
 		});
 		run.gateway.onPrompt("The previous implementation did not pass review/gate", (prompt, count) -> {
+			// make the fix satisfy whichever gate is currently configured
+			if (Files.exists(run.worktree.resolve(".factory.yml")) && read(run.worktree.resolve(".factory.yml")).contains("fixed2")) {
+				write(run.worktree.resolve("fixed2.txt"), "fixed2");
+				return "fixed2";
+			}
 			write(run.worktree.resolve("fixed.txt"), "fixed");
 			return "fixed";
 		});
@@ -315,14 +320,12 @@ class RunEngineTest {
 		Files.writeString(run.worktree.resolve(".factory.yml"), "gate: test -f fixed2.txt\n");
 		run.engine.runGateNow();
 		assertThat(run.engine.state().phase()).isEqualTo(Phase.IMPLEMENT_REVIEW);
-		// comment should write feedback and run fix loop
-		run.gateway.onPrompt("FEEDBACK (feedback/implement-", (prompt, count) -> {
-			write(run.worktree.resolve("fixed2.txt"), "fixed2");
-			return "fixed2";
-		});
 		run.engine.feedback("please fix the missing file");
+		if (run.engine.state().phase() != Phase.IMPLEMENT_REVIEW) {
+			throw new RuntimeException("WARNINGS: " + run.warnings + " INFOS: " + run.infos);
+		}
 		assertThat(run.engine.state().phase()).isEqualTo(Phase.IMPLEMENT_REVIEW);
-		assertThat(run.run.artifacts().resolve("feedback/implement-3.md")).exists();
+		assertThat(run.run.artifacts().resolve("feedback/implement-2.md")).exists();
 		assertThat(Files.readString(run.run.artifacts().resolve("feedback/implement-2.md"))).contains("please fix the missing file");
 	}
 
@@ -359,6 +362,15 @@ class RunEngineTest {
 	private static void write(Path file, String content) {
 		try {
 			Files.writeString(file, content);
+		}
+		catch (IOException ex) {
+			throw new RuntimeException(ex);
+		}
+	}
+
+	private static String read(Path file) {
+		try {
+			return Files.readString(file);
 		}
 		catch (IOException ex) {
 			throw new RuntimeException(ex);

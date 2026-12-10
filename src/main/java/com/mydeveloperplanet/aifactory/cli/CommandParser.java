@@ -20,7 +20,7 @@ import org.springframework.stereotype.Component;
 public class CommandParser {
 
 	public static final String USAGE = """
-			AI Factory — M3 implement loop
+			AI Factory — M4 review loop
 
 			Usage:
 			  factory --repo <path> [check]
@@ -54,9 +54,9 @@ public class CommandParser {
 			Commands:
 			  <text>                     feedback for the current gate; while planning it is steered
 			  /start                     accept the interpreted request and begin planning
-			  /approve [--force]         accept the plan/implementation (plan approval refuses open questions)
-			  /comment <text>            explicit feedback (drives a plan revision)
-			  /show <artifact> [n]       plan | request | log | brief | gate | diff
+			  /approve [--force]         accept plan/implementation/review (blockers refuse unless --force)
+			  /comment [F<n>: <text>]    feedback; during review targets a finding
+			  /show <artifact> [n]       plan | request | log | brief | gate | review | diff
 			  /status                    show the run's state
 			  /gate                      run the configured gate now
 			  /pause /resume             later milestones

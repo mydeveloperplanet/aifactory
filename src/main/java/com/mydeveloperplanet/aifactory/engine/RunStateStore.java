@@ -89,6 +89,7 @@ public final class RunStateStore {
 			String requestSpec,
 			String requestSummary,
 			int planRevision,
+			int reviewRevision,
 			Map<String, String> sessions,
 			Map<String, Integer> feedbackCounts) {
 
@@ -99,7 +100,7 @@ public final class RunStateStore {
 					run.baseHead(), run.createdAt().toString(), state.updatedAt().toString(), state.phase().name(),
 					state.step(), state.attempt(), (request == null) ? null : request.title(),
 					(request == null) ? null : request.spec(), (request == null) ? null : request.summary(),
-					state.planRevision(), new LinkedHashMap<>(state.sessions()),
+					state.planRevision(), state.reviewRevision(), new LinkedHashMap<>(state.sessions()),
 					new LinkedHashMap<>(state.feedbackCounts()));
 		}
 
@@ -110,7 +111,7 @@ public final class RunStateStore {
 			RunRequest request = (this.requestTitle == null) ? null
 					: new RunRequest(this.requestTitle, nullToEmpty(this.requestSpec), nullToEmpty(this.requestSummary));
 			return new RunState(run, Phase.valueOf(this.phase), (this.step == null) ? "" : this.step, this.attempt,
-					Optional.ofNullable(request), this.planRevision,
+					Optional.ofNullable(request), this.planRevision, this.reviewRevision,
 					(this.sessions == null) ? Map.of() : this.sessions,
 					(this.feedbackCounts == null) ? Map.of() : this.feedbackCounts, Instant.parse(this.updatedAt));
 		}

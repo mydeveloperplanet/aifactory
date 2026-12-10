@@ -150,6 +150,85 @@ public final class PromptLibrary {
 				feedback.strip());
 	}
 
+	public static String review(RunRequest request, String requestMarkdown, String planMarkdown, String diff,
+			String gateOutput, int revision) {
+		return """
+				You are the reviewer for a software change. Review the implementation against the plan and the spec.
+				Do not modify any files. Do not trust the implementer; judge the diff and gate evidence.
+
+				Reply with only Markdown using exactly this structure:
+
+				# Review %d
+
+				## Verdict
+				<one short paragraph, include blocker/major/minor counts>
+
+				## Findings
+				### F1 [blocker] (S1) — <short title>
+				<evidence and required fix>
+
+				### F2 [major] (S2) — <short title>
+				...
+
+				## Gate
+				<one line summary; the factory records the authoritative gate log>
+
+				Rules:
+				- Use stable finding ids F1..Fn in order.
+				- Severity must be one of: blocker, major, minor.
+				- Put the related step id in parentheses when known, e.g. (S3), or (general).
+				- If there are no findings, write `- None` under Findings and do not invent issues.
+				- Be concrete: cite file paths, behavior, or missing acceptance criteria.
+
+				INTERPRETED REQUEST
+				%s
+
+				request.md
+				%s
+
+				plan.md
+				%s
+
+				DIFF
+				%s
+
+				GATE
+				%s
+				""".formatted(revision, request, requestMarkdown.strip(), planMarkdown.strip(),
+				(diff == null || diff.isBlank()) ? "(no diff)" : diff.strip(),
+				(gateOutput == null || gateOutput.isBlank()) ? "(no gate output)" : gateOutput.strip());
+	}
+
+	public static String fixReviewFindings(RunRequest request, String requestMarkdown, String planMarkdown,
+			String reviewMarkdown, String feedback, int attempt, int maxAttempts) {
+		return """
+				You are the implementer for a software change. The reviewer found issues.
+				Fix the findings in the current worktree. Do not renumber plan step ids and do not invent new finding ids.
+
+				INTERPRETED REQUEST
+				%s
+
+				request.md
+				%s
+
+				plan.md
+				%s
+
+				CURRENT REVIEW
+				%s
+
+				FEEDBACK / FINDINGS TO ADDRESS (attempt %d of %d)
+				%s
+
+				Rules:
+				- Address the reported findings, especially blockers.
+				- Do not run destructive git commands.
+				- Do not commit; the factory records the fix commit if needed.
+				- When done, reply briefly with what changed.
+				""".formatted(request, requestMarkdown.strip(), planMarkdown.strip(), reviewMarkdown.strip(),
+				attempt, maxAttempts, feedback.strip());
+	}
+
 	public static RunRequest parseInterpretation(String reply, ObjectMapper mapper) {
 		String payload = stripFences(reply);
 		JsonNode node = readObject(payload, mapper);
