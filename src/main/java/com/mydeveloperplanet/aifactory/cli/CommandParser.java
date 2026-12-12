@@ -20,11 +20,12 @@ import org.springframework.stereotype.Component;
 public class CommandParser {
 
 	public static final String USAGE = """
-			AI Factory — M4 review loop
+			AI Factory — M5 durability
 
 			Usage:
 			  factory --repo <path> [check]
 			  factory --repo <path> run [<request>]        start the interactive plan/implement loop
+			  factory resume <runId> [--repo <path>]       reopen a paused or interrupted run
 			  factory --repo <path> worktree create [--run <runId>]
 			  factory --repo <path> discard <runId>
 			  factory --repo <path> gate [--worktree <path>] [--run <runId>] [--attempt <n>]
@@ -32,12 +33,13 @@ public class CommandParser {
 			  factory --help
 
 			Global options:
-			  --repo <path>      target git repository (required)
+			  --repo <path>      target git repository (defaults to the current directory for resume)
 			  --help, -h         show this help
 
 			Commands:
 			  check              validate the repository and show .factory.yml settings (default)
-			  run                create a run worktree and open the REPL (M2: intake + plan loop)
+			  run                create a run worktree and open the REPL
+			  resume <runId>     reopen an existing run from its .factory/state.json
 			  worktree create    create branch factory/<runId> in a sibling worktree
 			  discard <runId>    remove the run's worktree and branch
 			  gate               run the configured gate; --run picks the run's worktree and log
@@ -57,12 +59,13 @@ public class CommandParser {
 			  /approve [--force]         accept plan/implementation/review (blockers refuse unless --force)
 			  /comment [F<n>: <text>]    feedback; during review targets a finding
 			  /show <artifact> [n]       plan | request | log | brief | gate | review | diff
-			  /status                    show the run's state
+			  /status                    show the run's state, including any quota pause
 			  /gate                      run the configured gate now
-			  /pause /resume             later milestones
+			  /pause                     suspend the run; a running phase is interrupted and recorded
+			  /resume                    continue; clears a quota pause early (at your risk)
 			  /abort                     end the run, leaving the worktree in place
 			  /help                      this vocabulary
-			  /quit                      exit; the worktree is left in place
+			  /quit                      exit; a running phase is paused, not killed
 			""";
 
 	public CliCommand parse(String... args) {
@@ -129,6 +132,13 @@ public class CommandParser {
 						: String.join(" ", positionals.subList(1, positionals.size())).strip();
 				yield new CliCommand.Run(requireRepo(repo),
 						request.isEmpty() ? Optional.empty() : Optional.of(request));
+			}
+			case "resume" -> {
+				if (positionals.size() != 2) {
+					throw new CliUsageException("usage: factory resume <runId> [--repo <path>]");
+				}
+				reject("resume", worktree, runId, attempt);
+				yield new CliCommand.Resume(defaultRepo(repo), runId(positionals.get(1)));
 			}
 			case "worktree" -> {
 				if (positionals.size() != 2 || !"create".equals(positionals.get(1))) {
@@ -291,6 +301,10 @@ public class CommandParser {
 			throw new CliUsageException("missing --repo <path>");
 		}
 		return repo;
+	}
+
+	private static Path defaultRepo(Path repo) {
+		return (repo == null) ? Path.of("") : repo;
 	}
 
 	private static void reject(String command, Object... options) {

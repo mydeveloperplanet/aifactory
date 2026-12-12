@@ -3,15 +3,20 @@ package com.mydeveloperplanet.aifactory.engine;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 
+import com.mydeveloperplanet.aifactory.domain.Pause;
+import com.mydeveloperplanet.aifactory.domain.PauseReason;
 import com.mydeveloperplanet.aifactory.domain.Phase;
+import com.mydeveloperplanet.aifactory.domain.ResumePoint;
 import com.mydeveloperplanet.aifactory.domain.Run;
 import com.mydeveloperplanet.aifactory.domain.RunId;
 import com.mydeveloperplanet.aifactory.domain.RunRequest;
@@ -22,6 +27,8 @@ import tools.jackson.databind.ObjectMapper;
  * snapshot or the new one, never a half-written file.
  */
 public final class RunStateStore {
+
+	private static final String TEMP_GLOB = "state-*.json.tmp";
 
 	private final Path stateFile;
 
@@ -54,6 +61,7 @@ public final class RunStateStore {
 			catch (AtomicMoveNotSupportedException ex) {
 				Files.move(temporary, this.stateFile, StandardCopyOption.REPLACE_EXISTING);
 			}
+			removeStaleTemporaries(directory);
 		}
 		catch (IOException ex) {
 			throw new IllegalStateException("cannot write " + this.stateFile + ": " + ex.getMessage(), ex);
@@ -74,6 +82,21 @@ public final class RunStateStore {
 		}
 	}
 
+	/** A crashed save can leave a partially written temporary next to the snapshot. */
+	private static void removeStaleTemporaries(Path directory) {
+		if (directory == null) {
+			return;
+		}
+		try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory, TEMP_GLOB)) {
+			for (Path stale : stream) {
+				Files.deleteIfExists(stale);
+			}
+		}
+		catch (IOException ignored) {
+			// best effort; the next save retries
+		}
+	}
+
 	record Snapshot(
 			String runId,
 			String repository,
@@ -91,17 +114,36 @@ public final class RunStateStore {
 			int planRevision,
 			int reviewRevision,
 			Map<String, String> sessions,
-			Map<String, Integer> feedbackCounts) {
+			Map<String, Integer> feedbackCounts,
+			String pauseReason,
+			String pauseResumePhase,
+			String pauseResumePoint,
+			Integer pauseHintIndex,
+			String pausedAt,
+			String pauseResumeAt,
+			Long pauseRetryAfterMs,
+			String pauseMessage,
+			Integer pauseServerAttempt) {
 
 		static Snapshot of(RunState state) {
 			Run run = state.run();
 			RunRequest request = state.request().orElse(null);
+			Pause pause = state.pause().orElse(null);
 			return new Snapshot(run.id().value(), run.repository().toString(), run.worktree().toString(), run.branch(),
 					run.baseHead(), run.createdAt().toString(), state.updatedAt().toString(), state.phase().name(),
 					state.step(), state.attempt(), (request == null) ? null : request.title(),
 					(request == null) ? null : request.spec(), (request == null) ? null : request.summary(),
 					state.planRevision(), state.reviewRevision(), new LinkedHashMap<>(state.sessions()),
-					new LinkedHashMap<>(state.feedbackCounts()));
+					new LinkedHashMap<>(state.feedbackCounts()),
+					(pause == null) ? null : pause.reason().name(),
+					(pause == null) ? null : pause.resumePhase().name(),
+					(pause == null) ? null : pause.resumePoint().name(),
+					(pause == null) ? null : pause.hintIndex(),
+					(pause == null) ? null : pause.pausedAt().toString(),
+					(pause == null || pause.resumeAt() == null) ? null : pause.resumeAt().toString(),
+					(pause == null || pause.retryAfter() == null) ? null : pause.retryAfter().toMillis(),
+					(pause == null) ? null : pause.message(),
+					(pause == null) ? null : pause.serverAttempt());
 		}
 
 		RunState toState() {
@@ -113,7 +155,26 @@ public final class RunStateStore {
 			return new RunState(run, Phase.valueOf(this.phase), (this.step == null) ? "" : this.step, this.attempt,
 					Optional.ofNullable(request), this.planRevision, this.reviewRevision,
 					(this.sessions == null) ? Map.of() : this.sessions,
-					(this.feedbackCounts == null) ? Map.of() : this.feedbackCounts, Instant.parse(this.updatedAt));
+					(this.feedbackCounts == null) ? Map.of() : this.feedbackCounts, pause(), Instant.parse(this.updatedAt));
+		}
+
+		private Optional<Pause> pause() {
+			if (this.pauseReason == null) {
+				return Optional.empty();
+			}
+			PauseReason reason = PauseReason.valueOf(this.pauseReason);
+			Phase resumePhase = (this.pauseResumePhase == null) ? Phase.PAUSED
+					: Phase.valueOf(this.pauseResumePhase);
+			ResumePoint resumePoint = (this.pauseResumePoint == null) ? ResumePoint.NONE
+					: ResumePoint.valueOf(this.pauseResumePoint);
+			Instant paused = (this.pausedAt == null) ? Instant.now() : Instant.parse(this.pausedAt);
+			Instant resumeAt = (this.pauseResumeAt == null) ? null : Instant.parse(this.pauseResumeAt);
+			Duration retryAfter = (this.pauseRetryAfterMs == null) ? null
+					: Duration.ofMillis(this.pauseRetryAfterMs);
+			int hintIndex = (this.pauseHintIndex == null) ? 0 : this.pauseHintIndex;
+			int serverAttempt = (this.pauseServerAttempt == null) ? 0 : this.pauseServerAttempt;
+			return Optional.of(new Pause(reason, resumePhase, resumePoint, hintIndex, paused, resumeAt, retryAfter,
+					this.pauseMessage, serverAttempt));
 		}
 
 		private static String nullToEmpty(String value) {

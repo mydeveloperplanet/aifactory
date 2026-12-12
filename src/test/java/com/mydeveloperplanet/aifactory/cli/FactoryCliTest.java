@@ -40,9 +40,19 @@ class FactoryCliTest {
 		Renderer renderer = new Renderer(new PrintStream(this.out, true, StandardCharsets.UTF_8),
 				new PrintStream(this.err, true, StandardCharsets.UTF_8));
 		this.cli = new FactoryCli(new CommandParser(), new WorktreeManager(),
-				new GateConfigLoader(properties), new GateRunner(), renderer,
-				(repo, events) -> {
-					throw new com.mydeveloperplanet.aifactory.FactoryException("no REPL in this test");
+				new GateConfigLoader(properties), new GateRunner(), renderer, new com.mydeveloperplanet.aifactory.engine.RunEngineFactory() {
+					@Override
+					public com.mydeveloperplanet.aifactory.engine.RunSession create(Path repo,
+							com.mydeveloperplanet.aifactory.engine.EngineEvents events) {
+						throw new com.mydeveloperplanet.aifactory.FactoryException("no REPL in this test");
+					}
+
+					@Override
+					public com.mydeveloperplanet.aifactory.engine.RunSession resume(Path repo,
+							com.mydeveloperplanet.aifactory.domain.RunId runId,
+							com.mydeveloperplanet.aifactory.engine.EngineEvents events) {
+						throw new com.mydeveloperplanet.aifactory.FactoryException("no run " + runId.value() + " under " + repo);
+					}
 				}, properties);
 	}
 
@@ -153,6 +163,30 @@ class FactoryCliTest {
 		assertThat(exitCode).isZero();
 		assertThat(output()).contains("setup     (none)");
 		assertThat(errors()).contains("no setup command configured");
+	}
+
+	@Test
+	void resumeDefaultsTheRepositoryToTheCurrentDirectory() {
+		int exitCode = this.cli.execute("resume", "abc123");
+
+		assertThat(exitCode).isEqualTo(1);
+		assertThat(errors()).contains("no run abc123");
+	}
+
+	@Test
+	void resumeAcceptsAnExplicitRepository() {
+		int exitCode = this.cli.execute("resume", "abc123", "--repo", this.fixture.root().toString());
+
+		assertThat(exitCode).isEqualTo(1);
+		assertThat(errors()).contains("no run abc123", this.fixture.root().toString());
+	}
+
+	@Test
+	void resumeRequiresARunId() {
+		int exitCode = this.cli.execute("resume");
+
+		assertThat(exitCode).isEqualTo(2);
+		assertThat(errors()).contains("usage: factory resume <runId>");
 	}
 
 	@Test

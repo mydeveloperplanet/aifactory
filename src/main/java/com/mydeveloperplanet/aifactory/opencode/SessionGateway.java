@@ -18,6 +18,15 @@ public interface SessionGateway extends AutoCloseable {
 	/** Send {@code text} into a live session without waiting for it to finish (D16). */
 	void steer(String sessionId, String text);
 
+	/** True when the server still knows this session; used to reuse sessions on resume. */
+	boolean exists(String sessionId);
+
+	/** Best-effort interrupt of a running session ({@code /pause}). */
+	void interrupt(String sessionId);
+
+	/** Ensure the server is reachable, respawning a spawned server if it died. */
+	void reconnect();
+
 	@Override
 	void close();
 

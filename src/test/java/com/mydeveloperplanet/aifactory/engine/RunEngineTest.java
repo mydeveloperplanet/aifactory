@@ -368,7 +368,7 @@ class RunEngineTest {
 		}
 	}
 
-	private static String read(Path file) {
+	static String read(Path file) {
 		try {
 			return Files.readString(file);
 		}
@@ -378,7 +378,11 @@ class RunEngineTest {
 	}
 
 	private EngineFixture start() {
-		Repository repository = new WorktreeManager().open(this.fixture.root());
+		return startFixture(this.fixture.root(), this.properties);
+	}
+
+	static EngineFixture startFixture(Path repositoryRoot, FactoryProperties properties) {
+		Repository repository = new WorktreeManager().open(repositoryRoot);
 		Worktree worktree = new WorktreeManager().create(repository, RunId.of("abc123"));
 		Run run = new Run(RunId.of("abc123"), repository.root(), worktree.path(), worktree.branch(),
 				repository.head(), Instant.now());
@@ -398,12 +402,12 @@ class RunEngineTest {
 				warnings.add(message);
 			}
 		};
-		RunEngine engine = new RunEngine(RunState.start(run), store, gateway, new CommitService(), this.properties,
+		RunEngine engine = new RunEngine(RunState.start(run), store, gateway, new CommitService(), properties,
 				PhaseScheduler.direct(), events, transcript);
 		return new EngineFixture(run, engine, gateway, store, infos, warnings, worktree.path());
 	}
 
-	private static String git(Path directory, String... arguments) throws Exception {
+	static String git(Path directory, String... arguments) throws Exception {
 		List<String> command = new ArrayList<>();
 		command.add("git");
 		command.add("-C");
@@ -418,30 +422,46 @@ class RunEngineTest {
 		return output;
 	}
 
-	private record EngineFixture(Run run, RunEngine engine, FakeGateway gateway, RunStateStore store,
+	record EngineFixture(Run run, RunEngine engine, FakeGateway gateway, RunStateStore store,
 			List<String> infos, List<String> warnings, Path worktree) {
 	}
 
-	private static final class FakeGateway implements SessionGateway {
+	static final class FakeGateway implements SessionGateway {
 
-		private final Deque<String> replies = new ArrayDeque<>();
+		final Deque<String> replies = new ArrayDeque<>();
 
-		private final List<String> prompts = new ArrayList<>();
+		final List<String> prompts = new ArrayList<>();
 
-		private final List<String> steered = new ArrayList<>();
+		final List<String> steered = new ArrayList<>();
 
-		private final List<java.util.function.BiFunction<String, Integer, String>> handlers = new ArrayList<>();
+		final List<java.util.function.BiFunction<String, Integer, String>> handlers = new ArrayList<>();
 
-		private String defaultReply;
+		final Deque<RuntimeException> failures = new ArrayDeque<>();
+
+		final Deque<RuntimeException> openFailures = new ArrayDeque<>();
+
+		String defaultReply;
+
+		boolean sessionExists = true;
+
+		int interrupts;
+
+		int reconnects;
 
 		@Override
 		public String openSession(String title, String agent, String model, Path directory) {
+			if (!this.openFailures.isEmpty()) {
+				throw this.openFailures.removeFirst();
+			}
 			return "ses_1";
 		}
 
 		@Override
 		public String prompt(String sessionId, String text, java.time.Duration timeout) {
 			this.prompts.add(text);
+			if (!this.failures.isEmpty()) {
+				throw this.failures.removeFirst();
+			}
 			for (var handler : this.handlers) {
 				String result = handler.apply(text, this.prompts.size());
 				if (result != null) {
@@ -461,9 +481,28 @@ class RunEngineTest {
 			this.handlers.add((text, count) -> text.contains(contains) ? fn.apply(text, count) : null);
 		}
 
+		void failWith(RuntimeException ex) {
+			this.failures.addLast(ex);
+		}
+
 		@Override
 		public void steer(String sessionId, String text) {
 			this.steered.add(text);
+		}
+
+		@Override
+		public boolean exists(String sessionId) {
+			return this.sessionExists;
+		}
+
+		@Override
+		public void interrupt(String sessionId) {
+			this.interrupts++;
+		}
+
+		@Override
+		public void reconnect() {
+			this.reconnects++;
 		}
 
 		@Override

@@ -151,6 +151,29 @@ class CommandParserTest {
 	}
 
 	@Test
+	void parsesResumeWithAnExplicitRepository() {
+		CliCommand.Resume resume = (CliCommand.Resume) parser.parse("--repo", "/tmp/repo", "resume", "abc123");
+
+		assertThat(resume.repo()).isEqualTo(Path.of("/tmp/repo"));
+		assertThat(resume.runId()).isEqualTo(com.mydeveloperplanet.aifactory.domain.RunId.of("abc123"));
+	}
+
+	@Test
+	void resumeDefaultsTheRepositoryToTheCurrentDirectory() {
+		CliCommand.Resume resume = (CliCommand.Resume) parser.parse("resume", "abc123");
+
+		assertThat(resume.repo()).isEqualTo(Path.of(""));
+		assertThat(resume.runId()).isEqualTo(com.mydeveloperplanet.aifactory.domain.RunId.of("abc123"));
+	}
+
+	@Test
+	void rejectsResumeWithoutARunId() {
+		assertThatThrownBy(() -> parser.parse("--repo", "/tmp/repo", "resume"))
+			.isInstanceOf(CliUsageException.class)
+			.hasMessageContaining("usage: factory resume <runId>");
+	}
+
+	@Test
 	void plainReplTextIsFeedback() {
 		ReplCommand command = parser.parseRepl("looks good, but change X");
 

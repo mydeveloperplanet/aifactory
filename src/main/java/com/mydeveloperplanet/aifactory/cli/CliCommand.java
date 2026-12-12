@@ -20,6 +20,9 @@ public sealed interface CliCommand {
 	record Run(Path repo, Optional<String> request) implements CliCommand {
 	}
 
+	record Resume(Path repo, RunId runId) implements CliCommand {
+	}
+
 	record CreateWorktree(Path repo, Optional<RunId> runId) implements CliCommand {
 	}
 

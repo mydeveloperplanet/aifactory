@@ -105,6 +105,7 @@ public class FactoryCli implements ApplicationRunner, ExitCodeGenerator {
 				yield 0;
 			}
 			case CliCommand.Run run -> runRepl(run);
+			case CliCommand.Resume resume -> runReplResume(resume);
 			case CliCommand.CreateWorktree create -> {
 				createWorktree(create);
 				yield 0;
@@ -122,6 +123,12 @@ public class FactoryCli implements ApplicationRunner, ExitCodeGenerator {
 		BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
 		return new Repl(this.renderer, this.engineFactory, this.properties, input).run(command.repo(),
 				command.request());
+	}
+
+	private int runReplResume(CliCommand.Resume command) {
+		BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+		return new Repl(this.renderer, this.engineFactory, this.properties, input).resume(command.repo(),
+				command.runId());
 	}
 
 	private void check(Path candidate) {

@@ -52,7 +52,33 @@ public final class Repl {
 	}
 
 	public int run(Path repository, Optional<String> initialRequest) {
-		EngineEvents events = new EngineEvents() {
+		RunSession session;
+		try {
+			session = this.engineFactory.create(repository, events());
+		}
+		catch (FactoryException | IllegalStateException ex) {
+			this.renderer.error("%s", ex.getMessage());
+			return 1;
+		}
+		session.transcript().append("engine", "run started");
+		return drive(session, initialRequest, false);
+	}
+
+	public int resume(Path repository, com.mydeveloperplanet.aifactory.domain.RunId runId) {
+		RunSession session;
+		try {
+			session = this.engineFactory.resume(repository, runId, events());
+		}
+		catch (FactoryException | IllegalStateException ex) {
+			this.renderer.error("%s", ex.getMessage());
+			return 1;
+		}
+		session.transcript().append("engine", "run resumed");
+		return drive(session, Optional.empty(), true);
+	}
+
+	private EngineEvents events() {
+		return new EngineEvents() {
 			@Override
 			public void info(String message) {
 				synchronized (Repl.this.renderer) {
@@ -67,30 +93,26 @@ public final class Repl {
 				}
 			}
 		};
+	}
 
-		RunSession session;
-		try {
-			session = this.engineFactory.create(repository, events);
-		}
-		catch (FactoryException | IllegalStateException ex) {
-			this.renderer.error("%s", ex.getMessage());
-			return 1;
-		}
-
+	private int drive(RunSession session, Optional<String> initialRequest, boolean resumed) {
 		RunEngine engine = session.engine();
 		RunTranscript transcript = session.transcript();
 		RunState state = engine.state();
-		transcript.append("engine", "run started");
 		this.renderer.line("run       %s", state.run().id());
 		this.renderer.line("branch    %s", state.run().branch());
 		this.renderer.line("worktree  %s", state.run().worktree());
-		this.renderer.line("type the work you want, then /start (or /help)");
+		this.renderer.line(resumed ? "resumed   %s" : "type the work you want, then /start (or /help)",
+				state.phase().name());
 
 		int exitCode = 0;
-		if (initialRequest.isPresent()) {
-			engine.request(initialRequest.get());
-		}
 		try {
+			if (resumed) {
+				engine.resumeAfterRestart();
+			}
+			else if (initialRequest.isPresent()) {
+				engine.request(initialRequest.get());
+			}
 			exitCode = loop(engine);
 		}
 		finally {
@@ -105,12 +127,18 @@ public final class Repl {
 			this.renderer.blank();
 			this.renderer.line("run       %s (%s)", finalState.run().id(), finalState.phase().name());
 			this.renderer.line("worktree  %s", finalState.run().worktree());
-			if (finalState.phase() != Phase.FAILED) {
+			if (finalState.phase() == Phase.PAUSED) {
+				this.renderer.line("next      factory --repo %s resume %s", finalState.run().repository(),
+						finalState.run().id());
+			}
+			else if (finalState.phase() != Phase.FAILED) {
 				this.renderer.line("next      git -C %s merge %s", finalState.run().repository(),
 						finalState.run().branch());
 			}
-			this.renderer.line("          factory --repo %s discard %s", finalState.run().repository(),
-					finalState.run().id());
+			if (finalState.phase() != Phase.PAUSED) {
+				this.renderer.line("          factory --repo %s discard %s", finalState.run().repository(),
+						finalState.run().id());
+			}
 		}
 		return exitCode;
 	}
@@ -128,6 +156,7 @@ public final class Repl {
 				return 1;
 			}
 			if (line == null) {
+				engine.pauseForQuit();
 				return 0;
 			}
 			ReplCommand command;
@@ -192,11 +221,11 @@ public final class Repl {
 				return false;
 			}
 			case ReplCommand.Pause ignored -> {
-				this.renderer.warning("/pause arrives with the durability milestone (M5)");
+				engine.pause();
 				return false;
 			}
 			case ReplCommand.Resume ignored -> {
-				this.renderer.warning("/resume arrives with the durability milestone (M5)");
+				engine.resume(true);
 				return false;
 			}
 			case ReplCommand.Abort ignored -> {
@@ -208,6 +237,7 @@ public final class Repl {
 				return false;
 			}
 			case ReplCommand.Quit ignored -> {
+				engine.pauseForQuit();
 				return true;
 			}
 		}

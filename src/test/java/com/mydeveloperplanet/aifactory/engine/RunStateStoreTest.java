@@ -6,7 +6,10 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 
+import com.mydeveloperplanet.aifactory.domain.Pause;
+import com.mydeveloperplanet.aifactory.domain.PauseReason;
 import com.mydeveloperplanet.aifactory.domain.Phase;
+import com.mydeveloperplanet.aifactory.domain.ResumePoint;
 import com.mydeveloperplanet.aifactory.domain.Run;
 import com.mydeveloperplanet.aifactory.domain.RunId;
 import com.mydeveloperplanet.aifactory.domain.RunRequest;
@@ -53,6 +56,42 @@ class RunStateStoreTest {
 		RunStateStore store = new RunStateStore(this.temp.resolve(".factory/state.json"));
 
 		assertThat(store.load()).isEmpty();
+	}
+
+	@Test
+	void writesAndReadsAPauseRecord() throws Exception {
+		Run run = new Run(RunId.of("abc123"), this.temp.resolve("repo"), this.temp.resolve("repo.factory-abc123"),
+				"factory/abc123", "deadbeef", Instant.parse("2026-12-08T10:00:00Z"));
+		Pause pause = new Pause(PauseReason.QUOTA, Phase.PLANNING, ResumePoint.PLAN, 2,
+				Instant.parse("2026-12-08T10:05:00Z"), Instant.parse("2026-12-08T10:10:00Z"),
+				java.time.Duration.ofMinutes(5), "provider rate_limit", 0);
+		RunState state = RunState.start(run).phase(Phase.PLANNING).paused(pause);
+
+		RunStateStore store = new RunStateStore(run.factoryDir().resolve("state.json"));
+		store.save(state);
+
+		String json = Files.readString(store.stateFile());
+		assertThat(json).contains("\"phase\":\"PAUSED\"", "\"pauseReason\":\"QUOTA\"",
+				"\"pauseResumePhase\":\"PLANNING\"", "\"pauseResumePoint\":\"PLAN\"", "\"pauseRetryAfterMs\":300000");
+		RunState loaded = store.load().orElseThrow();
+		assertThat(loaded.phase()).isEqualTo(Phase.PAUSED);
+		assertThat(loaded.pause()).contains(pause);
+		assertThat(loaded.resume().phase()).isEqualTo(Phase.PLANNING);
+	}
+
+	@Test
+	void aSaveRemovesStaleTemporaryFiles() throws Exception {
+		Run run = new Run(RunId.of("abc123"), this.temp.resolve("repo"), this.temp.resolve("repo.factory-abc123"),
+				"factory/abc123", "deadbeef", Instant.parse("2026-12-08T10:00:00Z"));
+		Files.createDirectories(run.factoryDir());
+		Path stale = run.factoryDir().resolve("state-crashed.json.tmp");
+		Files.writeString(stale, "half a snapshot");
+		RunStateStore store = new RunStateStore(run.factoryDir().resolve("state.json"));
+
+		store.save(RunState.start(run));
+
+		assertThat(stale).doesNotExist();
+		assertThat(store.load()).isPresent();
 	}
 
 }

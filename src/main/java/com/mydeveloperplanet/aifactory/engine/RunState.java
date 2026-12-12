@@ -6,6 +6,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
+import com.mydeveloperplanet.aifactory.domain.Pause;
 import com.mydeveloperplanet.aifactory.domain.Phase;
 import com.mydeveloperplanet.aifactory.domain.Run;
 import com.mydeveloperplanet.aifactory.domain.RunRequest;
@@ -25,6 +26,7 @@ public record RunState(
 		int reviewRevision,
 		Map<String, String> sessions,
 		Map<String, Integer> feedbackCounts,
+		Optional<Pause> pause,
 		Instant updatedAt) {
 
 	public static final String PLANNER_SESSION = "plan";
@@ -40,50 +42,53 @@ public record RunState(
 		request = (request == null) ? Optional.empty() : request;
 		sessions = Map.copyOf(sessions);
 		feedbackCounts = Map.copyOf(feedbackCounts);
+		pause = (pause == null) ? Optional.empty() : pause;
 		Objects.requireNonNull(updatedAt, "updatedAt");
 	}
 
 	public static RunState start(Run run) {
-		return new RunState(run, Phase.INTAKE, "", 0, Optional.empty(), 0, 0, Map.of(), Map.of(), Instant.now());
+		return new RunState(run, Phase.INTAKE, "", 0, Optional.empty(), 0, 0, Map.of(), Map.of(), Optional.empty(),
+				Instant.now());
 	}
 
+	/** A plain phase transition clears any pause; a pause is only set via {@link #paused}. */
 	public RunState phase(Phase next) {
-		return new RunState(this.run, next, this.step, this.attempt, this.request, this.planRevision, this.reviewRevision, this.sessions,
-				this.feedbackCounts, Instant.now());
+		return new RunState(this.run, next, this.step, this.attempt, this.request, this.planRevision, this.reviewRevision,
+				this.sessions, this.feedbackCounts, Optional.empty(), Instant.now());
 	}
 
 	public RunState step(String nextStep) {
-		return new RunState(this.run, this.phase, nextStep, this.attempt, this.request, this.planRevision, this.reviewRevision,
-				this.sessions, this.feedbackCounts, Instant.now());
+		return new RunState(this.run, this.phase, nextStep, this.attempt, this.request, this.planRevision,
+				this.reviewRevision, this.sessions, this.feedbackCounts, this.pause, Instant.now());
 	}
 
 	public RunState request(RunRequest next) {
-		return new RunState(this.run, this.phase, this.step, this.attempt, Optional.of(next), this.planRevision, this.reviewRevision,
-				this.sessions, this.feedbackCounts, Instant.now());
+		return new RunState(this.run, this.phase, this.step, this.attempt, Optional.of(next), this.planRevision,
+				this.reviewRevision, this.sessions, this.feedbackCounts, this.pause, Instant.now());
 	}
 
 	public RunState planRevision(int revision) {
-		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, revision, this.reviewRevision, this.sessions,
-				this.feedbackCounts, Instant.now());
+		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, revision, this.reviewRevision,
+				this.sessions, this.feedbackCounts, this.pause, Instant.now());
 	}
 
 	public RunState session(String name, String sessionId) {
 		Map<String, String> next = new LinkedHashMap<>(this.sessions);
 		next.put(name, sessionId);
-		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, this.reviewRevision, next,
-				this.feedbackCounts, Instant.now());
+		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision,
+				this.reviewRevision, next, this.feedbackCounts, this.pause, Instant.now());
 	}
 
 	public RunState feedbackCount(String phase, int count) {
 		Map<String, Integer> next = new LinkedHashMap<>(this.feedbackCounts);
 		next.put(phase, count);
-		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, this.reviewRevision, this.sessions,
-				next, Instant.now());
+		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision,
+				this.reviewRevision, this.sessions, next, this.pause, Instant.now());
 	}
 
 	public RunState reviewRevision(int revision) {
-		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, revision, this.sessions,
-				this.feedbackCounts, Instant.now());
+		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, revision,
+				this.sessions, this.feedbackCounts, this.pause, Instant.now());
 	}
 
 	public Optional<String> session(String name) {
@@ -95,13 +100,26 @@ public record RunState(
 	}
 
 	public RunState attempt(int nextAttempt) {
-		return new RunState(this.run, this.phase, this.step, nextAttempt, this.request, this.planRevision, this.reviewRevision, this.sessions,
-				this.feedbackCounts, Instant.now());
+		return new RunState(this.run, this.phase, this.step, nextAttempt, this.request, this.planRevision,
+				this.reviewRevision, this.sessions, this.feedbackCounts, this.pause, Instant.now());
+	}
+
+	/** Enters {@link Phase#PAUSED} and records why the run stopped. */
+	public RunState paused(Pause next) {
+		return new RunState(this.run, Phase.PAUSED, this.step, this.attempt, this.request, this.planRevision,
+				this.reviewRevision, this.sessions, this.feedbackCounts, Optional.of(next), Instant.now());
+	}
+
+	/** Leaves {@link Phase#PAUSED}, restoring the phase that was active before the pause. */
+	public RunState resume() {
+		Phase restored = this.pause.map(Pause::resumePhase).orElse(this.phase);
+		return new RunState(this.run, restored, this.step, this.attempt, this.request, this.planRevision,
+				this.reviewRevision, this.sessions, this.feedbackCounts, Optional.empty(), Instant.now());
 	}
 
 	public RunState touched() {
-		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision, this.reviewRevision, this.sessions,
-				this.feedbackCounts, Instant.now());
+		return new RunState(this.run, this.phase, this.step, this.attempt, this.request, this.planRevision,
+				this.reviewRevision, this.sessions, this.feedbackCounts, this.pause, Instant.now());
 	}
 
 }

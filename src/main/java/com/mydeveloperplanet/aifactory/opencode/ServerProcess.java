@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -34,13 +35,16 @@ public final class ServerProcess implements AutoCloseable {
 	private final String password;
 	private final Path logFile;
 	private final Thread outputPump;
+	private final Thread shutdownHook;
 
-	private ServerProcess(Process process, URI baseUri, String password, Path logFile, Thread outputPump) {
+	private ServerProcess(Process process, URI baseUri, String password, Path logFile, Thread outputPump,
+			Thread shutdownHook) {
 		this.process = process;
 		this.baseUri = baseUri;
 		this.password = password;
 		this.logFile = logFile;
 		this.outputPump = outputPump;
+		this.shutdownHook = shutdownHook;
 	}
 
 	public URI baseUri() {
@@ -57,7 +61,12 @@ public final class ServerProcess implements AutoCloseable {
 
 	public static ServerProcess attach(URI baseUri, String password) {
 		Objects.requireNonNull(baseUri, "baseUri");
-		return new ServerProcess(null, baseUri, (password == null || password.isBlank()) ? null : password, null, null);
+		return new ServerProcess(null, baseUri, (password == null || password.isBlank()) ? null : password, null, null,
+				null);
+	}
+
+	public boolean isSpawned() {
+		return this.process != null;
 	}
 
 	public static ServerProcess spawn(String executable, Path workDirectory, Path xdgRoot, String configContent,
@@ -94,6 +103,7 @@ public final class ServerProcess implements AutoCloseable {
 		env.put("XDG_DATA_HOME", xdgRoot.resolve("data").toString());
 		env.put("XDG_STATE_HOME", xdgRoot.resolve("state").toString());
 		env.put("XDG_CACHE_HOME", xdgRoot.resolve("cache").toString());
+		applyHomeFallback(executable, workDirectory, xdgRoot, env);
 		if (configContent != null && !configContent.isBlank()) {
 			// The pinned OpenCode 2.4.5 build does not pick up agent profiles from
 			// OPENCODE_CONFIG_CONTENT, so the profiles are written to the uncommitted
@@ -150,7 +160,9 @@ public final class ServerProcess implements AutoCloseable {
 			if (password == null) {
 				password = passwordFuture.orTimeout(2, TimeUnit.SECONDS).exceptionally(ex -> null).join();
 			}
-			return new ServerProcess(process, uri, password, logFile, pump);
+			Thread shutdownHook = new Thread(() -> terminate(process), "opencode-server-shutdown");
+			Runtime.getRuntime().addShutdownHook(shutdownHook);
+			return new ServerProcess(process, uri, password, logFile, pump, shutdownHook);
 		}
 		catch (Exception ex) {
 			process.destroyForcibly();
@@ -168,6 +180,42 @@ public final class ServerProcess implements AutoCloseable {
 			}
 			throw new OpenCodeException(message, ex);
 		}
+	}
+
+	/**
+	 * D8 / open spike 2: if {@code opencode debug paths} still resolves anything under
+	 * the real home, pin a per-run {@code HOME} inside {@code .factory/}. Best effort:
+	 * an unavailable or slow probe leaves the XDG variables in charge.
+	 */
+	private static void applyHomeFallback(String executable, Path workDirectory, Path xdgRoot, Map<String, String> env) {
+		Map<String, String> probeEnv = new HashMap<>(env);
+		String debugPaths = XdgEnvironment.probe(executable, workDirectory, probeEnv, Duration.ofSeconds(5))
+			.orElse(null);
+		if (debugPaths == null) {
+			return;
+		}
+		String homeValue = env.getOrDefault("HOME", System.getProperty("user.home", "."));
+		Path home = Path.of(homeValue).toAbsolutePath().normalize();
+		if (!XdgEnvironment.escapesHome(xdgRoot, home, debugPaths)) {
+			return;
+		}
+		Path runHome = workDirectory.toAbsolutePath().normalize().resolve(".factory/home");
+		try {
+			Files.createDirectories(runHome);
+		}
+		catch (IOException ex) {
+			return;
+		}
+		env.put("HOME", runHome.toString());
+		env.put("USERPROFILE", runHome.toString());
+	}
+
+	private static void terminate(Process process) {
+		if (process == null || !process.isAlive()) {
+			return;
+		}
+		process.descendants().forEach(ProcessHandle::destroyForcibly);
+		process.destroyForcibly();
 	}
 
 	private static void appendLog(Path logFile, String line) {
@@ -204,6 +252,14 @@ public final class ServerProcess implements AutoCloseable {
 	public void close() {
 		if (this.process == null) {
 			return;
+		}
+		if (this.shutdownHook != null) {
+			try {
+				Runtime.getRuntime().removeShutdownHook(this.shutdownHook);
+			}
+			catch (IllegalStateException ignored) {
+				// JVM is already shutting down; the hook will run.
+			}
 		}
 		this.process.destroy();
 		try {

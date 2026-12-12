@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -14,8 +15,11 @@ import com.mydeveloperplanet.aifactory.config.AgentProfiles;
 import com.mydeveloperplanet.aifactory.config.FactoryProperties;
 import com.mydeveloperplanet.aifactory.domain.Finding;
 import com.mydeveloperplanet.aifactory.domain.GateResult;
+import com.mydeveloperplanet.aifactory.domain.Pause;
+import com.mydeveloperplanet.aifactory.domain.PauseReason;
 import com.mydeveloperplanet.aifactory.domain.Phase;
 import com.mydeveloperplanet.aifactory.domain.Plan;
+import com.mydeveloperplanet.aifactory.domain.ResumePoint;
 import com.mydeveloperplanet.aifactory.domain.Review;
 import com.mydeveloperplanet.aifactory.domain.Run;
 import com.mydeveloperplanet.aifactory.domain.RunRequest;
@@ -25,13 +29,15 @@ import com.mydeveloperplanet.aifactory.gate.GateConfigLoader;
 import com.mydeveloperplanet.aifactory.gate.GateRunner;
 import com.mydeveloperplanet.aifactory.git.CommitService;
 import com.mydeveloperplanet.aifactory.git.DiffService;
+import com.mydeveloperplanet.aifactory.opencode.OpenCodeException;
 import com.mydeveloperplanet.aifactory.opencode.SessionGateway;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * The M2 state machine: intake and the plan loop. All transitions are plain Java (D4);
- * the model only produces text, and the engine decides what that text is allowed to
- * change.
+ * The plain-Java state machine for a run (D4): intake, plan, implementation, gate and
+ * review. M5 adds durable pauses: a quota or transport failure writes {@code PAUSED}
+ * with a resume point, a provider 5xx is retried a bounded number of times, and
+ * {@code /pause} / {@code /resume} / {@code factory resume} replay the recorded point.
  */
 public final class RunEngine implements AutoCloseable {
 
@@ -74,6 +80,12 @@ public final class RunEngine implements AutoCloseable {
 	private volatile boolean busy;
 
 	private volatile boolean closed;
+
+	private volatile ResumePoint activeResumePoint = ResumePoint.NONE;
+
+	private volatile int activeHintIndex;
+
+	private int serverFailures;
 
 	private String rawRequest;
 
@@ -187,6 +199,8 @@ public final class RunEngine implements AutoCloseable {
 			case PLAN_REVIEW -> revise(clean);
 			case PLANNING, IMPLEMENTING, FIXING, GATE -> steer(clean);
 			case IMPLEMENT_REVIEW -> reviseImplementation(clean);
+			case REVIEW_REVIEW -> reviseFromReview(clean);
+			case PAUSED -> this.events.warn("run is paused; /resume to continue (or /abort)");
 			default -> this.events.warn("feedback for " + current.phase().name().toLowerCase(Locale.ROOT)
 					+ " is not handled in this milestone");
 		}
@@ -226,6 +240,10 @@ public final class RunEngine implements AutoCloseable {
 		}
 		if (current.phase() == Phase.IMPLEMENT_REVIEW) {
 			approveImplementation(force);
+			return;
+		}
+		if (current.phase() == Phase.REVIEW_REVIEW) {
+			approveReview(force);
 			return;
 		}
 		this.events.warn("/approve is only valid when a plan or implementation is awaiting review (phase is "
@@ -327,6 +345,7 @@ public final class RunEngine implements AutoCloseable {
 		return switch (phase) {
 			case INTAKE, PLANNING, PLAN_REVIEW -> RunState.PLANNER_SESSION;
 			case IMPLEMENTING, IMPLEMENT_REVIEW, FIXING, GATE -> RunState.IMPLEMENTER_SESSION;
+			case REVIEWING, REVIEW_REVIEW -> RunState.REVIEWER_SESSION_PREFIX + "current";
 			default -> null;
 		};
 	}
@@ -344,6 +363,10 @@ public final class RunEngine implements AutoCloseable {
 		RunState current = state();
 		if (this.busy) {
 			this.events.warn("a phase is still running; wait for it to settle before running the gate");
+			return;
+		}
+		if (current.phase() == Phase.PAUSED) {
+			this.events.warn("run is paused; /resume before running the gate");
 			return;
 		}
 		if (current.phase() == Phase.INTAKE || current.phase() == Phase.PLANNING || current.phase() == Phase.PLAN_REVIEW) {
@@ -368,18 +391,11 @@ public final class RunEngine implements AutoCloseable {
 	}
 
 	private void beginImplementation() {
-		this.busy = true;
-		this.scheduler.submit(() -> {
-			try {
-				runImplementationLoop();
-			}
-			catch (RuntimeException ex) {
-				failPhase("implementation failed: " + describe(ex));
-			}
-			finally {
-				this.busy = false;
-			}
-		});
+		submitPhase("implementation failed: ", () -> runImplementationLoop(1));
+	}
+
+	private void beginGateRetries(int startAttempt) {
+		submitPhase("implementation failed: ", () -> runGateWithRetries(startAttempt));
 	}
 
 	/** Visible for tests: run gate path with result return. */
@@ -406,18 +422,8 @@ public final class RunEngine implements AutoCloseable {
 			this.transcript.append("engine", "implementation feedback " + feedbackIndex);
 			this.events.info("implementation feedback recorded; fixing…");
 			final int index = feedbackIndex;
-			this.busy = true;
-			this.scheduler.submit(() -> {
-				try {
-					runFixLoop("feedback/implement-" + index + ".md", readArtifact("feedback/implement-" + index + ".md"));
-				}
-				catch (RuntimeException ex) {
-					failPhase("fix failed: " + describe(ex));
-				}
-				finally {
-					this.busy = false;
-				}
-			});
+			submitPhase("fix failed: ", () -> runFixLoop("feedback/implement-" + index + ".md",
+					readArtifact("feedback/implement-" + index + ".md"), index, 1));
 		}
 		catch (RuntimeException ex) {
 			if (captured) {
@@ -432,7 +438,7 @@ public final class RunEngine implements AutoCloseable {
 		}
 	}
 
-	private void runImplementationLoop() {
+	private void runImplementationLoop(int gateStartAttempt) {
 		Plan currentPlan = loadPlan();
 		List<Step> active = currentPlan.activeSteps();
 		String session = implementerSession();
@@ -452,20 +458,26 @@ public final class RunEngine implements AutoCloseable {
 			String prompt = PromptLibrary.implementStep(state().request().orElseThrow(), requestMarkdown,
 					readArtifact("plan.md"), step, index + 1, active.size());
 			writeBrief("implement-" + step.id().toLowerCase(Locale.ROOT) + "-a1", prompt);
-			this.sessions.prompt(session, prompt, this.promptTimeout);
+			promptOrPause(session, prompt, ResumePoint.IMPLEMENT, 0);
 			ensureStepCommit(step);
+			if (state().phase() == Phase.PAUSED) {
+				throw new PhasePaused();
+			}
 			this.transcript.append("engine", "implemented " + step.id());
 			this.events.info("step " + step.id() + " committed");
 		}
-		runGateWithRetries();
+		runGateWithRetries(gateStartAttempt);
 	}
 
-	private void runFixLoop(String feedbackPath, String feedbackContent) {
+	private void runFixLoop(String feedbackPath, String feedbackContent, int feedbackIndex, int startAttempt) {
 		int max = Math.max(1, this.properties.attempts().implement());
-		int attempt = 1;
+		int attempt = Math.max(1, startAttempt);
 		while (true) {
-			runFixAttempt(attempt, max, feedbackPath, feedbackContent);
+			runFixAttempt(attempt, max, feedbackPath, feedbackContent, ResumePoint.FIX_IMPLEMENT, feedbackIndex);
 			GateResult result = runAndCommitGate(attempt);
+			if (state().phase() == Phase.PAUSED) {
+				throw new PhasePaused();
+			}
 			if (result.success()) {
 				markImplementationReady(result, attempt);
 				return;
@@ -481,11 +493,14 @@ public final class RunEngine implements AutoCloseable {
 		}
 	}
 
-	private void runGateWithRetries() {
+	private void runGateWithRetries(int startAttempt) {
 		int max = Math.max(1, this.properties.attempts().implement());
-		int attempt = 1;
+		int attempt = Math.max(1, startAttempt);
 		while (true) {
 			GateResult result = runAndCommitGate(attempt);
+			if (state().phase() == Phase.PAUSED) {
+				throw new PhasePaused();
+			}
 			if (result.success()) {
 				markImplementationReady(result, attempt);
 				return;
@@ -503,12 +518,13 @@ public final class RunEngine implements AutoCloseable {
 				this.state = this.state.feedbackCount("implement", Math.max(state().feedbackCount("implement"), attempt));
 				persist();
 			}
-			runFixAttempt(attempt, max, feedbackPath, feedback);
+			runFixAttempt(attempt, max, feedbackPath, feedback, ResumePoint.GATE, attempt);
 			attempt++;
 		}
 	}
 
-	private void runFixAttempt(int attempt, int max, String feedbackPath, String feedbackContent) {
+	private void runFixAttempt(int attempt, int max, String feedbackPath, String feedbackContent, ResumePoint point,
+			int hintIndex) {
 		synchronized (this.lock) {
 			this.state = this.state.phase(Phase.FIXING).attempt(attempt);
 			persist();
@@ -519,7 +535,7 @@ public final class RunEngine implements AutoCloseable {
 		String prompt = PromptLibrary.fixImplementation(state().request().orElseThrow(), requestMarkdown,
 				readArtifact("plan.md"), feedbackContent, feedbackPath, attempt, max);
 		writeBrief("fix-" + attempt, prompt);
-		this.sessions.prompt(session, prompt, this.promptTimeout);
+		promptOrPause(session, prompt, point, hintIndex);
 		commitFixIfNeeded(attempt);
 	}
 
@@ -718,11 +734,11 @@ public final class RunEngine implements AutoCloseable {
 
 	private String implementerSession() {
 		Optional<String> existing = state().session(RunState.IMPLEMENTER_SESSION);
-		if (existing.isPresent()) {
+		if (existing.isPresent() && sessionExists(existing.get())) {
 			return existing.get();
 		}
-		String session = this.sessions.openSession("implement " + run().id().value(), AgentProfiles.IMPLEMENTER,
-				this.properties.models().implement(), run().worktree());
+		String session = openSession("implement " + run().id().value(), AgentProfiles.IMPLEMENTER,
+				this.properties.models().implement());
 		synchronized (this.lock) {
 			this.state = this.state.session(RunState.IMPLEMENTER_SESSION, session);
 			persist();
@@ -731,26 +747,35 @@ public final class RunEngine implements AutoCloseable {
 	}
 
 	private void beginReview() {
-		this.busy = true;
-		this.scheduler.submit(() -> {
-			try {
-				runReviewPass();
+		submitPhase("review failed: ", this::runReviewPass);
+	}
+
+	/**
+	 * Opens a session. An ancillary {@code 429} is logged and retried once; it must not
+	 * turn into a run pause (D11: only session prompts are the run path).
+	 */
+	private String openSession(String title, String agent, String model) {
+		try {
+			return this.sessions.openSession(title, agent, model, run().worktree());
+		}
+		catch (OpenCodeException ex) {
+			if (!ex.isRateLimited()) {
+				throw ex;
 			}
-			catch (RuntimeException ex) {
-				failPhase("review failed: " + describe(ex));
-			}
-			finally {
-				this.busy = false;
-			}
-		});
+			Duration wait = ex.retryAfter().orElse(Duration.ofSeconds(5));
+			Duration capped = wait.compareTo(Duration.ofMinutes(1)) > 0 ? Duration.ofMinutes(1) : wait;
+			this.events.warn("ancillary rate limit while opening a session; retrying in " + capped.toSeconds() + "s");
+			this.scheduler.sleep(capped);
+			return this.sessions.openSession(title, agent, model, run().worktree());
+		}
 	}
 
 	private void runReviewPass() {
 		RunState current = state();
 		int revision = current.reviewRevision() + 1;
 		String sessionName = RunState.REVIEWER_SESSION_PREFIX + revision;
-		String session = this.sessions.openSession("review " + run().id().value() + " #" + revision,
-				AgentProfiles.REVIEWER, this.properties.models().review(), run().worktree());
+		String session = openSession("review " + run().id().value() + " #" + revision,
+				AgentProfiles.REVIEWER, this.properties.models().review());
 		synchronized (this.lock) {
 			this.state = this.state.session(sessionName, session).session(RunState.REVIEWER_SESSION_PREFIX + "current", session)
 					.phase(Phase.REVIEWING).attempt(1).reviewRevision(revision);
@@ -763,7 +788,10 @@ public final class RunEngine implements AutoCloseable {
 		String prompt = PromptLibrary.review(state().request().orElseThrow(), requestMarkdown, readArtifact("plan.md"),
 				diff, gateOutput, revision);
 		writeBrief("review-" + revision, prompt);
-		String reply = this.sessions.prompt(session, prompt, this.promptTimeout);
+		String reply = promptOrPause(session, prompt, ResumePoint.REVIEW, revision);
+		if (state().phase() == Phase.PAUSED) {
+			throw new PhasePaused();
+		}
 		Review parsed = parseAndNormalizeReview(reply);
 		String markdown = ReviewMarkdown.render(revision, parsed, latestGateResult(), latestGateLogRelative());
 		writeArtifact("review-" + revision + ".md", markdown.endsWith("\n") ? markdown : markdown + "\n");
@@ -821,18 +849,8 @@ public final class RunEngine implements AutoCloseable {
 			this.transcript.append("engine", "review feedback " + feedbackIndex);
 			this.events.info("review feedback recorded; fixing…");
 			final int index = feedbackIndex;
-			this.busy = true;
-			this.scheduler.submit(() -> {
-				try {
-					runReviewFixLoop("feedback/review-" + index + ".md", readArtifact("feedback/review-" + index + ".md"));
-				}
-				catch (RuntimeException ex) {
-					failPhase("review fix failed: " + describe(ex));
-				}
-				finally {
-					this.busy = false;
-				}
-			});
+			submitPhase("review fix failed: ", () -> runReviewFixLoop("feedback/review-" + index + ".md",
+					readArtifact("feedback/review-" + index + ".md"), index, 1));
 		}
 		catch (RuntimeException ex) {
 			if (captured) {
@@ -847,12 +865,15 @@ public final class RunEngine implements AutoCloseable {
 		}
 	}
 
-	private void runReviewFixLoop(String feedbackPath, String feedbackContent) {
+	private void runReviewFixLoop(String feedbackPath, String feedbackContent, int feedbackIndex, int startAttempt) {
 		int max = Math.max(1, this.properties.attempts().review());
-		int attempt = 1;
+		int attempt = Math.max(1, startAttempt);
 		while (true) {
-			runReviewFixAttempt(attempt, max, feedbackPath, feedbackContent);
+			runReviewFixAttempt(attempt, max, feedbackPath, feedbackContent, feedbackIndex);
 			GateResult result = runAndCommitGate(attemptForReviewGate(attempt));
+			if (state().phase() == Phase.PAUSED) {
+				throw new PhasePaused();
+			}
 			if (!result.success() && !result.skipped()) {
 				reportGate(result);
 				if (attempt >= max) {
@@ -870,7 +891,8 @@ public final class RunEngine implements AutoCloseable {
 		}
 	}
 
-	private void runReviewFixAttempt(int attempt, int max, String feedbackPath, String feedbackContent) {
+	private void runReviewFixAttempt(int attempt, int max, String feedbackPath, String feedbackContent,
+			int feedbackIndex) {
 		synchronized (this.lock) {
 			this.state = this.state.phase(Phase.FIXING).attempt(attempt);
 			persist();
@@ -884,7 +906,7 @@ public final class RunEngine implements AutoCloseable {
 		String prompt = PromptLibrary.fixReviewFindings(state().request().orElseThrow(), requestMarkdown,
 				readArtifact("plan.md"), reviewMarkdown, feedbackContent, attempt, max);
 		writeBrief("review-fix-" + state().reviewRevision() + "-a" + attempt, prompt);
-		this.sessions.prompt(session, prompt, this.promptTimeout);
+		promptOrPause(session, prompt, ResumePoint.FIX_REVIEW, feedbackIndex);
 		commitFixIfNeededForReview(attempt);
 	}
 
@@ -1030,6 +1052,328 @@ public final class RunEngine implements AutoCloseable {
 		}
 	}
 
+	/** Suspends the run. A running phase is interrupted and recorded as PAUSED (M5). */
+	public void pause() {
+		RunState current = state();
+		if (current.phase() == Phase.PAUSED) {
+			this.events.info("the run is already paused");
+			return;
+		}
+		if (current.phase() == Phase.DONE || current.phase() == Phase.FAILED) {
+			this.events.warn("the run is " + current.phase().name().toLowerCase(Locale.ROOT) + "; there is nothing to pause");
+			return;
+		}
+		boolean running = this.busy;
+		ResumePoint point = running ? this.activeResumePoint : inferResumePoint(current.phase());
+		int hint = running ? this.activeHintIndex : 0;
+		Pause pause = new Pause(PauseReason.MANUAL, current.phase(), point, hint, Instant.now(), null, null,
+				"paused by user", 0);
+		synchronized (this.lock) {
+			this.state = this.state.paused(pause);
+			persist();
+		}
+		if (running) {
+			interruptActive(current);
+		}
+		this.transcript.append("engine", "paused in " + current.phase().name());
+		this.events.info("paused in " + current.phase().name() + "; /resume to continue");
+	}
+
+	/** Called by {@code /quit} and EOF: a running phase is paused, not killed. */
+	public void pauseForQuit() {
+		if (this.busy) {
+			pause();
+		}
+	}
+
+	/**
+	 * Continues a paused run. A future automatic pause is left scheduled unless
+	 * {@code force} is set ({@code /resume} clears it early, at your risk).
+	 */
+	public void resume(boolean force) {
+		if (this.closed) {
+			return;
+		}
+		RunState current = state();
+		if (this.busy) {
+			this.events.warn("a phase is still running; wait for it to settle before resuming");
+			return;
+		}
+		if (current.phase() == Phase.PAUSED) {
+			Pause pause = current.pause().orElse(null);
+			if (pause != null && pause.automatic() && !pause.due(Instant.now()) && !force) {
+				this.events.info("still paused until " + pause.resumeAt() + "; auto-resume is scheduled");
+				scheduleAutoResume(pause);
+				return;
+			}
+			synchronized (this.lock) {
+				this.state = this.state.resume();
+				persist();
+			}
+			this.transcript.append("engine", "resumed");
+			if (pause != null && pause.reason() == PauseReason.SERVER) {
+				try {
+					this.sessions.reconnect();
+				}
+				catch (RuntimeException ex) {
+					this.events.warn("reconnect failed: " + describe(ex));
+				}
+			}
+			this.events.info("resumed (" + this.state.phase().name() + ")");
+			dispatchResume(pause);
+			return;
+		}
+		if (actionable(current.phase())) {
+			ResumePoint point = inferResumePoint(current.phase());
+			this.events.info("continuing " + current.phase().name());
+			dispatchResume(new Pause(PauseReason.MANUAL, current.phase(), point, 0, Instant.now(), null, null,
+					"restart", 0));
+			return;
+		}
+		this.events.warn("nothing to resume (phase is " + current.phase().name() + ")");
+	}
+
+	public void resumeAfterRestart() {
+		resume(false);
+	}
+
+	private void dispatchResume(Pause pause) {
+		ResumePoint point = (pause == null) ? ResumePoint.NONE : pause.resumePoint();
+		int hint = (pause == null) ? 0 : pause.hintIndex();
+		switch (point) {
+			case INTAKE -> resumeIntake();
+			case PLAN -> resumePlanning();
+			case IMPLEMENT -> beginImplementation();
+			case FIX_IMPLEMENT -> resumeFixImplement(hint);
+			case GATE -> beginGateRetries(Math.max(1, state().attempt()));
+			case REVIEW -> beginReview();
+			case FIX_REVIEW -> resumeFixReview(hint);
+			case NONE -> this.events.info("run is at " + state().phase().name() + "; use /approve, /comment or /status");
+		}
+	}
+
+	private void resumePlanning() {
+		RunRequest request = state().request().orElse(null);
+		if (request == null) {
+			this.events.warn("cannot resume planning without an interpreted request");
+			return;
+		}
+		int revision = state().feedbackCount("plan");
+		Plan previous = (state().planRevision() > 0) ? loadPlanOrNull() : null;
+		String feedback = null;
+		Path feedbackFile = null;
+		if (revision > 0) {
+			feedback = readArtifactOrNull("feedback/plan-" + revision + ".md");
+			if (feedback != null) {
+				feedbackFile = artifactPath("feedback/plan-" + revision + ".md");
+			}
+		}
+		beginPlanning(previous, request, feedback, feedbackFile, revision);
+	}
+
+	private void resumeFixImplement(int feedbackIndex) {
+		String path = "feedback/implement-" + feedbackIndex + ".md";
+		String content = readArtifactOrNull(path);
+		if (content == null) {
+			this.events.warn("implementation feedback " + feedbackIndex + " is missing; restarting implementation");
+			beginImplementation();
+			return;
+		}
+		submitPhase("fix failed: ", () -> runFixLoop(path, content, feedbackIndex, Math.max(1, state().attempt())));
+	}
+
+	private void resumeFixReview(int feedbackIndex) {
+		String path = "feedback/review-" + feedbackIndex + ".md";
+		String content = readArtifactOrNull(path);
+		if (content == null) {
+			this.events.warn("review feedback " + feedbackIndex + " is missing; restarting review");
+			beginReview();
+			return;
+		}
+		submitPhase("review fix failed: ",
+				() -> runReviewFixLoop(path, content, feedbackIndex, Math.max(1, state().attempt())));
+	}
+
+	private boolean actionable(Phase phase) {
+		return switch (phase) {
+			case PLANNING, IMPLEMENTING, FIXING, GATE, REVIEWING -> true;
+			default -> false;
+		};
+	}
+
+	private static ResumePoint inferResumePoint(Phase phase) {
+		return switch (phase) {
+			case INTAKE -> ResumePoint.INTAKE;
+			case PLANNING -> ResumePoint.PLAN;
+			case IMPLEMENTING, FIXING, GATE -> ResumePoint.IMPLEMENT;
+			case REVIEWING -> ResumePoint.REVIEW;
+			default -> ResumePoint.NONE;
+		};
+	}
+
+	private void interruptActive(RunState current) {
+		String name = activeSessionName(current.phase());
+		if (name == null) {
+			return;
+		}
+		current.session(name).ifPresent((session) -> {
+			try {
+				this.sessions.interrupt(session);
+			}
+			catch (RuntimeException ignored) {
+				// best effort: the pause is already persisted
+			}
+		});
+	}
+
+	/**
+	 * The single model call path. Quota and transport failures pause the run and unwind
+	 * the phase with {@link PhasePaused}; provider 5xx get a bounded retry first.
+	 */
+	private String promptOrPause(String sessionId, String prompt, ResumePoint point, int hintIndex) {
+		if (state().phase() == Phase.PAUSED) {
+			// A pause that landed while the phase was between prompts wins over the prompt.
+			throw new PhasePaused();
+		}
+		this.activeResumePoint = point;
+		this.activeHintIndex = hintIndex;
+		int providerRetries = 0;
+		while (true) {
+			try {
+				String reply = this.sessions.prompt(sessionId, prompt, this.promptTimeout);
+				if (state().phase() == Phase.PAUSED) {
+					// /pause interrupted the live session; stop the phase instead of
+					// committing a partial reply over the paused snapshot.
+					throw new PhasePaused();
+				}
+				this.serverFailures = 0;
+				return reply;
+			}
+			catch (OpenCodeException ex) {
+				if (state().phase() == Phase.PAUSED) {
+					throw new PhasePaused();
+				}
+				switch (classify(ex)) {
+					case QUOTA -> {
+						Duration retryAfter = ex.retryAfter().orElse(Duration.ofMinutes(1));
+						pauseFor(PauseReason.QUOTA, point, hintIndex, Instant.now().plus(retryAfter), retryAfter,
+								"provider rate_limit; resume at " + Instant.now().plus(retryAfter), 0);
+						throw new PhasePaused();
+					}
+					case SERVER -> {
+						this.serverFailures++;
+						Duration delay = serverBackoff(this.serverFailures);
+						pauseFor(PauseReason.SERVER, point, hintIndex, Instant.now().plus(delay), delay,
+								"server unreachable; reconnect attempt " + this.serverFailures, this.serverFailures);
+						throw new PhasePaused();
+					}
+					case PROVIDER -> {
+						providerRetries++;
+						if (providerRetries >= 3) {
+							pauseFor(PauseReason.PROVIDER, point, hintIndex, null, null,
+									"provider failure after 3 retries; /resume to try again", 0);
+							throw new PhasePaused();
+						}
+						this.scheduler.sleep(Duration.ofSeconds(1L << (providerRetries - 1)));
+					}
+					default -> throw ex;
+				}
+			}
+		}
+	}
+
+	private static FailureKind classify(OpenCodeException ex) {
+		if (ex.isRateLimited()) {
+			return FailureKind.QUOTA;
+		}
+		Optional<Integer> status = ex.status();
+		if (status.isEmpty()) {
+			return ex.retryable() ? FailureKind.SERVER : FailureKind.OTHER;
+		}
+		return (status.get() >= 500) ? FailureKind.PROVIDER : FailureKind.OTHER;
+	}
+
+	private static Duration serverBackoff(int attempts) {
+		long seconds = Math.min(300, 15L * (1L << Math.min(Math.max(0, attempts - 1), 4)));
+		return Duration.ofSeconds(seconds);
+	}
+
+	private void pauseFor(PauseReason reason, ResumePoint point, int hintIndex, Instant resumeAt, Duration retryAfter,
+			String message, int serverAttempt) {
+		if (state().phase() == Phase.PAUSED) {
+			// A manual pause already won the race; keep its record and resume point.
+			return;
+		}
+		Pause pause = new Pause(reason, state().phase(), point, hintIndex, Instant.now(), resumeAt, retryAfter, message,
+				serverAttempt);
+		synchronized (this.lock) {
+			this.state = this.state.paused(pause);
+			persist();
+		}
+		this.transcript.append("engine", "paused: " + message);
+		this.events.warn("paused: " + message
+				+ (resumeAt == null ? " (/resume to try again)" : " (auto-resume at " + resumeAt + ")"));
+		scheduleAutoResume(pause);
+	}
+
+	private void scheduleAutoResume(Pause pause) {
+		if (!pause.automatic() || pause.resumeAt() == null) {
+			return;
+		}
+		Duration delay = Duration.between(Instant.now(), pause.resumeAt());
+		if (delay.isNegative()) {
+			delay = Duration.ZERO;
+		}
+		this.scheduler.schedule(delay, () -> {
+			RunState live = state();
+			if (live.phase() == Phase.PAUSED && !this.busy) {
+				resume(false);
+			}
+		});
+	}
+
+	private void submitPhase(String failurePrefix, Runnable body) {
+		this.busy = true;
+		this.scheduler.submit(() -> {
+			try {
+				body.run();
+			}
+			catch (PhasePaused ignored) {
+				// promptOrPause persisted PAUSED and scheduled any automatic resume
+			}
+			catch (RuntimeException ex) {
+				failPhase(failurePrefix + describe(ex));
+			}
+			finally {
+				this.busy = false;
+			}
+		});
+	}
+
+	private Plan loadPlanOrNull() {
+		try {
+			return loadPlan();
+		}
+		catch (RuntimeException ex) {
+			return null;
+		}
+	}
+
+	private enum FailureKind {
+		QUOTA, SERVER, PROVIDER, OTHER
+	}
+
+	/** Control-flow signal: the phase stopped because the run was paused, not failed. */
+	private static final class PhasePaused extends RuntimeException {
+
+		private static final long serialVersionUID = 1L;
+
+		PhasePaused() {
+			super(null, null, false, false);
+		}
+
+	}
+
 	private void failPhase(String message) {
 		synchronized (this.lock) {
 			this.state = this.state.phase(Phase.FAILED);
@@ -1045,6 +1389,15 @@ public final class RunEngine implements AutoCloseable {
 			this.events.warn("intake is closed (phase is " + snapshot.phase().name() + ")");
 			return;
 		}
+		String original = (this.rawRequest == null) ? text : this.rawRequest;
+		runIntake(original, correction ? text : null);
+	}
+
+	/**
+	 * Runs (or re-runs) the intake interpretation. The raw input is persisted first so a
+	 * quota pause during intake can be replayed after a restart.
+	 */
+	private void runIntake(String original, String correctionText) {
 		this.busy = true;
 		this.scheduler.submit(() -> {
 			String originalRequest = null;
@@ -1053,17 +1406,18 @@ public final class RunEngine implements AutoCloseable {
 			try {
 				originalRequest = readArtifactOrNull("request.md");
 				captured = true;
+				writeIntakeInput(original, correctionText);
 				String session = plannerSession();
-				String prompt = correction ? PromptLibrary.reinterpret(this.rawRequest == null ? text : this.rawRequest, text)
-						: PromptLibrary.interpret(text);
+				String prompt = (correctionText == null) ? PromptLibrary.interpret(original)
+						: PromptLibrary.reinterpret(original, correctionText);
 				int iteration = state().feedbackCount("intake") + 1;
 				writeBrief("intake-" + iteration, prompt);
-				String reply = this.sessions.prompt(session, prompt, this.promptTimeout);
+				String reply = promptOrPause(session, prompt, ResumePoint.INTAKE, iteration);
 				RunRequest request = PromptLibrary.parseInterpretation(reply, this.mapper);
-				String original = (this.rawRequest == null) ? text : this.rawRequest;
-				writeRequest(request, original, correction ? text : null);
+				writeRequest(request, original, correctionText);
 				commit("request: " + request.title(), Phase.INTAKE, "request");
 				committed = true;
+				deleteIntakeInput();
 				synchronized (this.lock) {
 					this.state = this.state.request(request).feedbackCount("intake", iteration);
 					persist();
@@ -1074,6 +1428,9 @@ public final class RunEngine implements AutoCloseable {
 					this.events.info("spec     " + request.spec());
 				}
 				this.events.info("type /start to plan, or type a correction");
+			}
+			catch (PhasePaused paused) {
+				// promptOrPause already persisted PAUSED; the intake input is kept for resume
 			}
 			catch (RuntimeException ex) {
 				if (captured && !committed) {
@@ -1091,6 +1448,53 @@ public final class RunEngine implements AutoCloseable {
 			}
 		});
 	}
+
+	private void resumeIntake() {
+		IntakeInput input = readIntakeInput();
+		if (input == null) {
+			this.events.warn("intake was paused before it produced a request; retype your request");
+			return;
+		}
+		runIntake(input.original(), input.correction());
+	}
+
+	private void writeIntakeInput(String original, String correction) {
+		Path file = run().factoryDir().resolve("intake.json");
+		try {
+			Files.createDirectories(file.getParent());
+			this.mapper.writeValue(file.toFile(), new IntakeInput(original, correction));
+		}
+		catch (IOException ex) {
+			throw new IllegalStateException("cannot write " + file + ": " + ex.getMessage(), ex);
+		}
+	}
+
+	private IntakeInput readIntakeInput() {
+		Path file = run().factoryDir().resolve("intake.json");
+		if (!Files.isRegularFile(file)) {
+			return null;
+		}
+		try {
+			IntakeInput input = this.mapper.readValue(file.toFile(), IntakeInput.class);
+			return (input == null || input.original() == null) ? null : input;
+		}
+		catch (RuntimeException ex) {
+			return null;
+		}
+	}
+
+	private void deleteIntakeInput() {
+		try {
+			Files.deleteIfExists(run().factoryDir().resolve("intake.json"));
+		}
+		catch (IOException ignored) {
+			// harmless leftover; the next successful intake overwrites it
+		}
+	}
+
+	private record IntakeInput(String original, String correction) {
+	}
+
 
 	private void revise(String feedback) {
 		int attempt;
@@ -1123,7 +1527,7 @@ public final class RunEngine implements AutoCloseable {
 				String prompt = PromptLibrary.plan(request, requestMarkdown, previousMarkdown, feedback);
 				writeBrief("plan-" + revision, prompt);
 				this.events.info(previous == null ? "planning…" : "revising the plan (revision " + revision + ")…");
-				String reply = this.sessions.prompt(session, prompt, this.promptTimeout);
+				String reply = promptOrPause(session, prompt, ResumePoint.PLAN, revision);
 				String markdown = PromptLibrary.stripFences(reply);
 				Plan candidate = PlanParser.parse(markdown);
 				PlanRevisionGuard.check(previous, candidate);
@@ -1144,6 +1548,10 @@ public final class RunEngine implements AutoCloseable {
 				candidate.openQuestions()
 					.forEach((question) -> this.events.info("question " + question));
 				this.events.info("review the plan with /show plan, then /approve or /comment");
+			}
+			catch (PhasePaused paused) {
+				// promptOrPause already persisted PAUSED; keep the committed plan of record
+				failed = true;
 			}
 			catch (RuntimeException ex) {
 				failed = true;
@@ -1185,16 +1593,25 @@ public final class RunEngine implements AutoCloseable {
 
 	private String plannerSession() {
 		Optional<String> existing = state().session(RunState.PLANNER_SESSION);
-		if (existing.isPresent()) {
+		if (existing.isPresent() && sessionExists(existing.get())) {
 			return existing.get();
 		}
-		String session = this.sessions.openSession("plan " + run().id().value(), AgentProfiles.PLANNER,
-				this.properties.models().plan(), run().worktree());
+		String session = openSession("plan " + run().id().value(), AgentProfiles.PLANNER,
+				this.properties.models().plan());
 		synchronized (this.lock) {
 			this.state = this.state.session(RunState.PLANNER_SESSION, session);
 			persist();
 		}
 		return session;
+	}
+
+	private boolean sessionExists(String sessionId) {
+		try {
+			return this.sessions.exists(sessionId);
+		}
+		catch (RuntimeException ex) {
+			return false;
+		}
 	}
 
 	private void writeRequest(RunRequest request, String verbatim, String correction) {

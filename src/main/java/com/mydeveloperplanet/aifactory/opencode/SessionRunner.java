@@ -9,6 +9,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import com.mydeveloperplanet.aifactory.opencode.dto.PermissionReplyRequest;
 import com.mydeveloperplanet.aifactory.opencode.dto.PermissionRequest;
@@ -28,10 +29,18 @@ public final class SessionRunner {
 
 	private final Path permissionLog;
 
+	private final Consumer<SseEvent> eventSink;
+
 	public SessionRunner(OpenCodeClient client, PermissionPolicy permissionPolicy, Path permissionLog) {
+		this(client, permissionPolicy, permissionLog, null);
+	}
+
+	public SessionRunner(OpenCodeClient client, PermissionPolicy permissionPolicy, Path permissionLog,
+			Consumer<SseEvent> eventSink) {
 		this.client = Objects.requireNonNull(client, "client");
 		this.permissionPolicy = Objects.requireNonNull(permissionPolicy, "permissionPolicy");
 		this.permissionLog = permissionLog;
+		this.eventSink = eventSink;
 	}
 
 	public RunResult runPrompt(String sessionId, String text, Duration timeout) {
@@ -49,6 +58,9 @@ public final class SessionRunner {
 			try {
 				this.client.streamEvents(event -> {
 					events.add(event);
+					if (this.eventSink != null) {
+						this.eventSink.accept(event);
+					}
 					if (!sessionId.equals(event.sessionId()) && !"permission.asked".equals(event.type())) {
 						return;
 					}

@@ -5,6 +5,7 @@ import java.time.Instant;
 
 import com.mydeveloperplanet.aifactory.FactoryException;
 import com.mydeveloperplanet.aifactory.config.FactoryProperties;
+import com.mydeveloperplanet.aifactory.domain.Phase;
 import com.mydeveloperplanet.aifactory.domain.Repository;
 import com.mydeveloperplanet.aifactory.domain.Run;
 import com.mydeveloperplanet.aifactory.domain.RunId;
@@ -49,6 +50,30 @@ public class DefaultRunEngineFactory implements RunEngineFactory {
 		RunTranscript transcript = new RunTranscript(run.factoryDir().resolve("transcript.log"));
 		SessionGateway gateway = OpenCodeSessionGateway.open(this.properties, run.worktree());
 		RunEngine engine = new RunEngine(initial, store, gateway, this.commits, this.properties,
+				PhaseScheduler.async(), events, transcript);
+		return new RunSession(engine, transcript);
+	}
+
+	@Override
+	public RunSession resume(Path repositoryPath, RunId runId, EngineEvents events) {
+		Repository repository = this.worktrees.open(repositoryPath);
+		Worktree worktree = this.worktrees.find(repository, runId)
+			.orElseThrow(() -> new FactoryException("no worktree found for run " + runId + " under " + repository.root()));
+		RunStateStore store = new RunStateStore(worktree.path().resolve(".factory/state.json"));
+		RunState state = store.load()
+			.orElseThrow(() -> new FactoryException("no state.json found for run " + runId + " at " + worktree.path()));
+		if (!state.run().id().equals(runId)) {
+			throw new FactoryException("state.json at " + worktree.path() + " belongs to run " + state.run().id()
+					+ ", not " + runId);
+		}
+		if (state.phase() == Phase.DONE || state.phase() == Phase.FAILED) {
+			throw new FactoryException("run " + runId + " is " + state.phase().name().toLowerCase(java.util.Locale.ROOT)
+					+ "; there is nothing to resume");
+		}
+		Run run = state.run();
+		RunTranscript transcript = new RunTranscript(run.factoryDir().resolve("transcript.log"));
+		SessionGateway gateway = OpenCodeSessionGateway.open(this.properties, run.worktree());
+		RunEngine engine = new RunEngine(state, store, gateway, this.commits, this.properties,
 				PhaseScheduler.async(), events, transcript);
 		return new RunSession(engine, transcript);
 	}

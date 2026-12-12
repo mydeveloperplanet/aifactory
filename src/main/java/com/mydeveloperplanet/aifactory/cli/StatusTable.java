@@ -21,6 +21,19 @@ public final class StatusTable {
 		line(table, "worktree", state.run().worktree().toString());
 		line(table, "branch", state.run().branch());
 		line(table, "phase", state.phase().name() + (busy ? " (running)" : ""));
+		state.pause().ifPresent((pause) -> {
+			String value = pause.reason().name().toLowerCase(java.util.Locale.ROOT);
+			if (pause.retryAfter() != null) {
+				value += " (retry after " + pause.retryAfter().toSeconds() + "s)";
+			}
+			if (pause.resumeAt() != null) {
+				value += " — resume at " + pause.resumeAt();
+			}
+			if (!pause.message().isBlank()) {
+				value += " — " + pause.message();
+			}
+			line(table, "pause", value);
+		});
 		if (state.step() != null && !state.step().isBlank()) {
 			String step = state.step();
 			if (plan.isPresent()) {
