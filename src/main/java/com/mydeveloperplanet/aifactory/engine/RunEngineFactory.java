@@ -13,7 +13,8 @@ public interface RunEngineFactory {
 
 	RunSession create(Path repository, EngineEvents events);
 
-	/** Reopens an existing run from its persisted worktree and {@code state.json}. */
+	/** Reopens an existing run from its persisted worktree and {@code state.json}. A failed run is
+	 * reopened too, so {@code /retry} can replay the recorded step. */
 	RunSession resume(Path repository, RunId runId, EngineEvents events);
 
 }

@@ -770,20 +770,50 @@ public final class RunEngine implements AutoCloseable {
 		}
 	}
 
+	/**
+	 * The number of review passes that actually produced a {@code review-<n>.md}. Older
+	 * states could record the revision before the artifact existed; trusting the file
+	 * keeps a resumed pass from skipping the one that never completed.
+	 */
+	private int completedReviewPass() {
+		int claimed = state().reviewRevision();
+		if (claimed <= 0) {
+			return 0;
+		}
+		if (readArtifactOrNull("review-" + claimed + ".md") != null) {
+			return claimed;
+		}
+		for (int pass = claimed - 1; pass >= 1; pass--) {
+			if (readArtifactOrNull("review-" + pass + ".md") != null) {
+				return pass;
+			}
+		}
+		return 0;
+	}
+
+	/**
+	 * Runs one review pass. Numbering is idempotent: a failed or paused pass keeps its
+	 * number and reuses its session, so a retry is really the same pass instead of a
+	 * new one that skips the missing {@code review-N.md}.
+	 */
 	private void runReviewPass() {
 		RunState current = state();
-		int revision = current.reviewRevision() + 1;
+		int revision = completedReviewPass() + 1;
 		String sessionName = RunState.REVIEWER_SESSION_PREFIX + revision;
-		String session = openSession("review " + run().id().value() + " #" + revision,
-				AgentProfiles.REVIEWER, this.properties.models().review());
+		String session = current.session(sessionName)
+			.filter(this::sessionExists)
+			.orElseGet(() -> openSession("review " + run().id().value() + " #" + revision, AgentProfiles.REVIEWER,
+					this.properties.models().review()));
 		synchronized (this.lock) {
-			this.state = this.state.session(sessionName, session).session(RunState.REVIEWER_SESSION_PREFIX + "current", session)
-					.phase(Phase.REVIEWING).attempt(1).reviewRevision(revision);
+			this.state = this.state.session(sessionName, session)
+				.session(RunState.REVIEWER_SESSION_PREFIX + "current", session)
+				.phase(Phase.REVIEWING)
+				.attempt(1);
 			persist();
 		}
 		this.events.info("reviewing (pass " + revision + ")…");
 		String requestMarkdown = readOrBuildRequest(state().request().orElseThrow());
-		String diff = this.diffs.diffForReview(run().worktree());
+		String diff = this.diffs.diffForReview(run().worktree(), run().baseHead());
 		String gateOutput = latestGateOutput();
 		String prompt = PromptLibrary.review(state().request().orElseThrow(), requestMarkdown, readArtifact("plan.md"),
 				diff, gateOutput, revision);
@@ -792,13 +822,13 @@ public final class RunEngine implements AutoCloseable {
 		if (state().phase() == Phase.PAUSED) {
 			throw new PhasePaused();
 		}
-		Review parsed = parseAndNormalizeReview(reply);
+		Review parsed = parseReviewWithRepair(revision, session, reply);
 		String markdown = ReviewMarkdown.render(revision, parsed, latestGateResult(), latestGateLogRelative());
 		writeArtifact("review-" + revision + ".md", markdown.endsWith("\n") ? markdown : markdown + "\n");
 		commit("review: pass " + revision, Phase.REVIEWING, "review-" + revision);
 		this.review = parsed;
 		synchronized (this.lock) {
-			this.state = this.state.phase(Phase.REVIEW_REVIEW);
+			this.state = this.state.reviewRevision(revision).phase(Phase.REVIEW_REVIEW);
 			persist();
 		}
 		this.transcript.append("engine", "review pass " + revision + " recorded");
@@ -933,6 +963,36 @@ public final class RunEngine implements AutoCloseable {
 			normalized.add(new Finding(expected, f.severity(), f.step(), f.title(), f.body()));
 		}
 		return new Review(parsed.verdict(), normalized, parsed.gateSummary());
+	}
+
+	/**
+	 * A reply can be empty or malformed without the provider failing. That is a model
+	 * formatting problem, not a reason to kill the run: ask once more, in the same
+	 * session, for exactly the required Markdown before giving up.
+	 */
+	private Review parseReviewWithRepair(int revision, String session, String reply) {
+		try {
+			return parseAndNormalizeReview(reply);
+		}
+		catch (PlanFormatException first) {
+			boolean empty = reply == null || reply.isBlank();
+			this.events.warn("review pass " + revision + " reply was " + (empty ? "empty" : "malformed") + " ("
+					+ first.getMessage() + "); asking the reviewer for the required format once");
+			String repair = PromptLibrary.reviewRepair(empty);
+			writeBrief("review-" + revision + "-repair", repair);
+			String retry = promptOrPause(session, repair, ResumePoint.REVIEW, revision);
+			if (state().phase() == Phase.PAUSED) {
+				throw new PhasePaused();
+			}
+			try {
+				return parseAndNormalizeReview(retry);
+			}
+			catch (PlanFormatException second) {
+				throw new PlanFormatException("the reviewer session " + session + " returned no usable review for pass "
+						+ revision + " after one repair prompt (" + (empty ? "empty reply" : "malformed reply") + "): "
+						+ second.getMessage());
+			}
+		}
 	}
 
 	private Review currentReview() {
@@ -1130,7 +1190,45 @@ public final class RunEngine implements AutoCloseable {
 					"restart", 0));
 			return;
 		}
+		if (current.phase() == Phase.FAILED) {
+			this.events.warn("the run failed; /retry replays the recorded step, /status shows where it stopped");
+			return;
+		}
 		this.events.warn("nothing to resume (phase is " + current.phase().name() + ")");
+	}
+
+	/**
+	 * Replays the engine function that failed. {@link #failPhase} persisted the resume
+	 * point and hint, so a terminal failure is recoverable without hand-editing
+	 * {@code state.json}.
+	 */
+	public void retry() {
+		if (this.closed) {
+			return;
+		}
+		RunState current = state();
+		if (this.busy) {
+			this.events.warn("a phase is still running; wait for it to settle before retrying");
+			return;
+		}
+		if (current.phase() != Phase.FAILED) {
+			this.events.warn("/retry is only for a failed run (phase is " + current.phase().name() + ")");
+			return;
+		}
+		ResumePoint point = current.retryPoint();
+		int hint = current.retryHintIndex();
+		if (point == ResumePoint.NONE) {
+			this.events.warn("this run recorded no retry point; use /status or /abort");
+			return;
+		}
+		Phase phase = phaseForRetry(point);
+		synchronized (this.lock) {
+			this.state = this.state.phase(phase).retryPoint(ResumePoint.NONE, 0);
+			persist();
+		}
+		this.transcript.append("engine", "retry from " + point.name());
+		this.events.info("retrying from " + point.name().toLowerCase(Locale.ROOT) + " (" + phase.name() + ")");
+		dispatchResume(new Pause(PauseReason.MANUAL, phase, point, hint, Instant.now(), null, null, "retry", 0));
 	}
 
 	public void resumeAfterRestart() {
@@ -1288,6 +1386,9 @@ public final class RunEngine implements AutoCloseable {
 		}
 		Optional<Integer> status = ex.status();
 		if (status.isEmpty()) {
+			if (ex.tag().filter((tag) -> tag.startsWith("provider.")).isPresent()) {
+				return FailureKind.PROVIDER;
+			}
 			return ex.retryable() ? FailureKind.SERVER : FailureKind.OTHER;
 		}
 		return (status.get() >= 500) ? FailureKind.PROVIDER : FailureKind.OTHER;
@@ -1375,12 +1476,57 @@ public final class RunEngine implements AutoCloseable {
 	}
 
 	private void failPhase(String message) {
+		ResumePoint point = retryPointForFailure();
+		int hint = retryHintForFailure(point);
 		synchronized (this.lock) {
-			this.state = this.state.phase(Phase.FAILED);
+			this.state = this.state.phase(Phase.FAILED).retryPoint(point, hint);
 			persist();
 		}
 		this.transcript.append("engine", message);
 		this.events.warn(message);
+		if (point != ResumePoint.NONE) {
+			this.events.info("/retry replays from " + point.name().toLowerCase(Locale.ROOT)
+					+ (hint > 0 ? " (hint " + hint + ")" : "") + "; /status shows the run");
+		}
+	}
+
+	/**
+	 * Where a failed phase can be replayed from. The phase is authoritative; only
+	 * {@link Phase#FIXING} is ambiguous (implementation feedback vs review feedback vs a
+	 * gate retry), so the last prompt point decides that case.
+	 */
+	private ResumePoint retryPointForFailure() {
+		return switch (state().phase()) {
+			case INTAKE -> ResumePoint.INTAKE;
+			case PLANNING -> ResumePoint.PLAN;
+			case IMPLEMENTING -> ResumePoint.IMPLEMENT;
+			case FIXING -> (this.activeResumePoint == ResumePoint.FIX_REVIEW || this.activeResumePoint == ResumePoint.GATE)
+					? this.activeResumePoint : ResumePoint.FIX_IMPLEMENT;
+			case GATE -> ResumePoint.GATE;
+			case REVIEWING -> ResumePoint.REVIEW;
+			default -> ResumePoint.NONE;
+		};
+	}
+
+	private int retryHintForFailure(ResumePoint point) {
+		return switch (point) {
+			case FIX_IMPLEMENT -> Math.max(1, state().feedbackCount("implement"));
+			case FIX_REVIEW -> Math.max(1, state().feedbackCount("review"));
+			case GATE -> Math.max(1, state().attempt());
+			default -> 0;
+		};
+	}
+
+	private static Phase phaseForRetry(ResumePoint point) {
+		return switch (point) {
+			case INTAKE -> Phase.INTAKE;
+			case PLAN -> Phase.PLANNING;
+			case IMPLEMENT -> Phase.IMPLEMENTING;
+			case FIX_IMPLEMENT, FIX_REVIEW -> Phase.FIXING;
+			case GATE -> Phase.GATE;
+			case REVIEW -> Phase.REVIEWING;
+			case NONE -> Phase.FAILED;
+		};
 	}
 
 	private void interpret(String text, boolean correction) {

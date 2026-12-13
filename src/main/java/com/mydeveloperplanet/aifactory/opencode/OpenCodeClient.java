@@ -303,33 +303,7 @@ public class OpenCodeClient implements AutoCloseable {
 	}
 
 	private OpenCodeException mapHttpError(String action, int status, String body, Throwable cause) {
-		String tag = null;
-		String message = null;
-		String reason = null;
-		Duration retryAfter = null;
-		try {
-			JsonNode node = this.mapper.readTree(body);
-			tag = text(node, "_tag");
-			message = text(node, "message");
-			reason = text(node, "reason");
-			if (tag == null && reason != null) {
-				tag = reason;
-			}
-			if (node.hasNonNull("retryAfterMs")) {
-				retryAfter = Duration.ofMillis(node.get("retryAfterMs").asLong());
-			}
-		}
-		catch (RuntimeException ignored) {
-			// not JSON or not the shape we expect
-		}
-		boolean retryable = status == 429 || status >= 500;
-		String detail = (message != null && !message.isBlank()) ? message : bodySnippet(body);
-		String prefix = "OpenCode " + action + " failed";
-		String label = tag != null ? tag : reason;
-		String rendered = prefix + " (HTTP " + status + (label != null ? ", " + label : "") + ")"
-				+ (reason != null && !reason.equals(label) ? " [" + reason + "]" : "")
-				+ (detail.isBlank() ? "" : ": " + detail);
-		return new OpenCodeException(rendered, tag, status, retryAfter, retryable, cause);
+		return OpenCodeErrors.http(action, status, body, cause);
 	}
 
 	private OpenCodeException mapTransport(String action, RuntimeException ex) {
@@ -347,21 +321,6 @@ public class OpenCodeClient implements AutoCloseable {
 			current = current.getCause();
 		}
 		return current;
-	}
-
-	private static String text(JsonNode node, String field) {
-		return (node != null && node.hasNonNull(field)) ? node.get(field).asText() : null;
-	}
-
-	private static String bodySnippet(String body) {
-		if (body == null) {
-			return "";
-		}
-		String trimmed = body.strip();
-		if (trimmed.length() > 400) {
-			return trimmed.substring(0, 400) + "...";
-		}
-		return trimmed;
 	}
 
 	private void applyAuth(HttpRequest.Builder builder) {

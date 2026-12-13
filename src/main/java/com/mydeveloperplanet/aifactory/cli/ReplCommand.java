@@ -38,6 +38,9 @@ public sealed interface ReplCommand {
 	record Resume() implements ReplCommand {
 	}
 
+	record Retry() implements ReplCommand {
+	}
+
 	record Abort() implements ReplCommand {
 	}
 

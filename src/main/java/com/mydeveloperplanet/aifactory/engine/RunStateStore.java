@@ -123,7 +123,9 @@ public final class RunStateStore {
 			String pauseResumeAt,
 			Long pauseRetryAfterMs,
 			String pauseMessage,
-			Integer pauseServerAttempt) {
+			Integer pauseServerAttempt,
+			String retryPoint,
+			Integer retryHintIndex) {
 
 		static Snapshot of(RunState state) {
 			Run run = state.run();
@@ -143,7 +145,9 @@ public final class RunStateStore {
 					(pause == null || pause.resumeAt() == null) ? null : pause.resumeAt().toString(),
 					(pause == null || pause.retryAfter() == null) ? null : pause.retryAfter().toMillis(),
 					(pause == null) ? null : pause.message(),
-					(pause == null) ? null : pause.serverAttempt());
+					(pause == null) ? null : pause.serverAttempt(),
+					(state.retryPoint() == ResumePoint.NONE) ? null : state.retryPoint().name(),
+					(state.retryPoint() == ResumePoint.NONE) ? null : state.retryHintIndex());
 		}
 
 		RunState toState() {
@@ -152,10 +156,13 @@ public final class RunStateStore {
 					Instant.parse(this.createdAt));
 			RunRequest request = (this.requestTitle == null) ? null
 					: new RunRequest(this.requestTitle, nullToEmpty(this.requestSpec), nullToEmpty(this.requestSummary));
+			ResumePoint retryPoint = (this.retryPoint == null) ? ResumePoint.NONE : ResumePoint.valueOf(this.retryPoint);
+			int retryHintIndex = (this.retryHintIndex == null) ? 0 : this.retryHintIndex;
 			return new RunState(run, Phase.valueOf(this.phase), (this.step == null) ? "" : this.step, this.attempt,
 					Optional.ofNullable(request), this.planRevision, this.reviewRevision,
 					(this.sessions == null) ? Map.of() : this.sessions,
-					(this.feedbackCounts == null) ? Map.of() : this.feedbackCounts, pause(), Instant.parse(this.updatedAt));
+					(this.feedbackCounts == null) ? Map.of() : this.feedbackCounts, pause(), retryPoint, retryHintIndex,
+					Instant.parse(this.updatedAt));
 		}
 
 		private Optional<Pause> pause() {

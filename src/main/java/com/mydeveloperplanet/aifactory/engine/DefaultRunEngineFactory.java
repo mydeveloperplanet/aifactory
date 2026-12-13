@@ -1,12 +1,15 @@
 package com.mydeveloperplanet.aifactory.engine;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Map;
 
 import com.mydeveloperplanet.aifactory.FactoryException;
 import com.mydeveloperplanet.aifactory.config.FactoryProperties;
 import com.mydeveloperplanet.aifactory.domain.Phase;
 import com.mydeveloperplanet.aifactory.domain.Repository;
+import com.mydeveloperplanet.aifactory.domain.ResumePoint;
 import com.mydeveloperplanet.aifactory.domain.Run;
 import com.mydeveloperplanet.aifactory.domain.RunId;
 import com.mydeveloperplanet.aifactory.domain.Worktree;
@@ -66,9 +69,11 @@ public class DefaultRunEngineFactory implements RunEngineFactory {
 			throw new FactoryException("state.json at " + worktree.path() + " belongs to run " + state.run().id()
 					+ ", not " + runId);
 		}
-		if (state.phase() == Phase.DONE || state.phase() == Phase.FAILED) {
-			throw new FactoryException("run " + runId + " is " + state.phase().name().toLowerCase(java.util.Locale.ROOT)
-					+ "; there is nothing to resume");
+		if (state.phase() == Phase.DONE) {
+			throw new FactoryException("run " + runId + " is done; there is nothing to resume");
+		}
+		if (state.phase() == Phase.FAILED) {
+			state = recoverFailedState(state, store);
 		}
 		Run run = state.run();
 		RunTranscript transcript = new RunTranscript(run.factoryDir().resolve("transcript.log"));
@@ -76,6 +81,39 @@ public class DefaultRunEngineFactory implements RunEngineFactory {
 		RunEngine engine = new RunEngine(state, store, gateway, this.commits, this.properties,
 				PhaseScheduler.async(), events, transcript);
 		return new RunSession(engine, transcript);
+	}
+
+	/**
+	 * A run that failed under an older factory build has no recorded retry point. Seed
+	 * one from the artifacts on disk so {@code /retry} works without hand-editing
+	 * {@code state.json}.
+	 */
+	private static RunState recoverFailedState(RunState state, RunStateStore store) {
+		if (state.retryPoint() != ResumePoint.NONE) {
+			return state;
+		}
+		RunState recovered = state.retryPoint(legacyRetryPoint(state.run().factoryDir(), state.sessions()), 0);
+		store.save(recovered);
+		return recovered;
+	}
+
+	/**
+	 * Infers the replay point of a legacy failure: intake without a request, planning
+	 * without a plan, review when a reviewer session was already opened (the failure
+	 * happened after implementation), otherwise implementation, which skips the steps
+	 * that are already committed.
+	 */
+	static ResumePoint legacyRetryPoint(Path artifacts, Map<String, String> sessions) {
+		if (!Files.isRegularFile(artifacts.resolve("request.md"))) {
+			return ResumePoint.INTAKE;
+		}
+		if (!Files.isRegularFile(artifacts.resolve("plan.md"))) {
+			return ResumePoint.PLAN;
+		}
+		boolean reviewStarted = sessions.keySet()
+			.stream()
+			.anyMatch((name) -> name.startsWith(RunState.REVIEWER_SESSION_PREFIX));
+		return reviewStarted ? ResumePoint.REVIEW : ResumePoint.IMPLEMENT;
 	}
 
 	private RunId nextRunId(Repository repository) {

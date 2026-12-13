@@ -228,6 +228,10 @@ public final class Repl {
 				engine.resume(true);
 				return false;
 			}
+			case ReplCommand.Retry ignored -> {
+				engine.retry();
+				return false;
+			}
 			case ReplCommand.Abort ignored -> {
 				engine.abort();
 				return true;
@@ -250,8 +254,9 @@ public final class Repl {
 
 	private void showDiff(RunState state) {
 		try {
+			String base = state.run().baseHead();
 			java.util.List<String> command = java.util.List.of("git", "-C", state.run().worktree().toString(), "diff",
-					"--stat");
+					"--stat", base);
 			Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
 			String out = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
 			int exit = process.waitFor();
@@ -259,9 +264,9 @@ public final class Repl {
 				this.renderer.error("git diff failed: %s", out.strip());
 				return;
 			}
-			this.renderer.line("--- git diff --stat (worktree) ---");
+			this.renderer.line("--- git diff --stat (since " + base + ") ---");
 			if (out.isBlank()) {
-				this.renderer.line("(no working tree changes)");
+				this.renderer.line("(no changes since the base commit)");
 			}
 			else {
 				this.renderer.print(out);
@@ -269,7 +274,8 @@ public final class Repl {
 					this.renderer.blank();
 				}
 			}
-			Process diff = new ProcessBuilder(java.util.List.of("git", "-C", state.run().worktree().toString(), "diff"))
+			Process diff = new ProcessBuilder(
+					java.util.List.of("git", "-C", state.run().worktree().toString(), "diff", base))
 				.redirectErrorStream(true).start();
 			String body = new String(diff.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
 			diff.waitFor();

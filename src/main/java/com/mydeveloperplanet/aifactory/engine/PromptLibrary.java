@@ -179,6 +179,8 @@ public final class PromptLibrary {
 				- Put the related step id in parentheses when known, e.g. (S3), or (general).
 				- If there are no findings, write `- None` under Findings and do not invent issues.
 				- Be concrete: cite file paths, behavior, or missing acceptance criteria.
+				- The session directory is the worktree: use relative paths only and never read outside it.
+				- The DIFF already contains every change since the run's base commit; treat a non-empty DIFF as the implementation under review even if the working tree looks clean.
 
 				INTERPRETED REQUEST
 				%s
@@ -197,6 +199,36 @@ public final class PromptLibrary {
 				""".formatted(revision, request, requestMarkdown.strip(), planMarkdown.strip(),
 				(diff == null || diff.isBlank()) ? "(no diff)" : diff.strip(),
 				(gateOutput == null || gateOutput.isBlank()) ? "(no gate output)" : gateOutput.strip());
+	}
+
+	/**
+	 * Sent in the same reviewer session when the first reply was empty or malformed. It
+	 * restates only the contract, so a formatting slip costs one prompt instead of the run.
+	 */
+	public static String reviewRepair(boolean empty) {
+		String problem = empty ? "Your previous reply was empty." : "Your previous reply did not match the required format.";
+		return """
+				%s The review was not recorded, so nothing has been accepted or rejected yet.
+				Reply again with only the Markdown review, using exactly this structure:
+
+				# Review <pass number>
+
+				## Verdict
+				<one short paragraph, include blocker/major/minor counts>
+
+				## Findings
+				### F1 [blocker|major|minor] (S1|general) — <short title>
+				<evidence and required fix>
+
+				## Gate
+				<one line summary>
+
+				Rules:
+				- Use only the severities blocker, major and minor.
+				- If there are no findings, write `- None` under Findings.
+				- Do not add prose before or after the Markdown, and do not modify any files.
+				- Use worktree-relative paths only; never read outside the session directory.
+				""".formatted(problem);
 	}
 
 	public static String fixReviewFindings(RunRequest request, String requestMarkdown, String planMarkdown,

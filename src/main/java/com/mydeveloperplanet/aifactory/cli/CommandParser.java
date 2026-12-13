@@ -25,7 +25,7 @@ public class CommandParser {
 			Usage:
 			  factory --repo <path> [check]
 			  factory --repo <path> run [<request>]        start the interactive plan/implement loop
-			  factory resume <runId> [--repo <path>]       reopen a paused or interrupted run
+			  factory resume <runId> [--repo <path>]       reopen a paused, interrupted or failed run
 			  factory --repo <path> worktree create [--run <runId>]
 			  factory --repo <path> discard <runId>
 			  factory --repo <path> gate [--worktree <path>] [--run <runId>] [--attempt <n>]
@@ -63,6 +63,7 @@ public class CommandParser {
 			  /gate                      run the configured gate now
 			  /pause                     suspend the run; a running phase is interrupted and recorded
 			  /resume                    continue; clears a quota pause early (at your risk)
+			  /retry                     replay a failed phase from its recorded resume point
 			  /abort                     end the run, leaving the worktree in place
 			  /help                      this vocabulary
 			  /quit                      exit; a running phase is paused, not killed
@@ -203,6 +204,7 @@ public class CommandParser {
 			case "/gate" -> noArgs(command, rest, new ReplCommand.Gate());
 			case "/pause" -> noArgs(command, rest, new ReplCommand.Pause());
 			case "/resume" -> noArgs(command, rest, new ReplCommand.Resume());
+			case "/retry" -> noArgs(command, rest, new ReplCommand.Retry());
 			case "/abort" -> noArgs(command, rest, new ReplCommand.Abort());
 			case "/help", "/?" -> noArgs(command, rest, new ReplCommand.Help());
 			case "/quit", "/exit" -> noArgs(command, rest, new ReplCommand.Quit());

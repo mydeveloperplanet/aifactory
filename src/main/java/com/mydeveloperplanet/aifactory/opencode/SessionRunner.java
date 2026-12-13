@@ -51,6 +51,7 @@ public final class SessionRunner {
 		CountDownLatch done = new CountDownLatch(1);
 		AtomicBoolean stop = new AtomicBoolean(false);
 		AtomicReference<Throwable> streamError = new AtomicReference<>();
+		AtomicReference<OpenCodeException> executionFailure = new AtomicReference<>();
 		List<SseEvent> events = new CopyOnWriteArrayList<>();
 		List<PermissionDecision> decisions = new CopyOnWriteArrayList<>();
 
@@ -67,7 +68,15 @@ public final class SessionRunner {
 					if ("permission.asked".equals(event.type()) && sessionId.equals(event.sessionId())) {
 						handlePermission(sessionId, event, decisions);
 					}
-					if (sessionId.equals(event.sessionId()) && isTerminal(event.type())) {
+					if (sessionId.equals(event.sessionId()) && "session.execution.failed".equals(event.type())) {
+						executionFailure.compareAndSet(null, OpenCodeErrors.executionFailed(sessionId, event.data()));
+						done.countDown();
+					}
+					else if (sessionId.equals(event.sessionId()) && "session.execution.interrupted".equals(event.type())) {
+						executionFailure.compareAndSet(null, OpenCodeErrors.executionInterrupted(sessionId));
+						done.countDown();
+					}
+					else if (sessionId.equals(event.sessionId()) && isTerminal(event.type())) {
 						done.countDown();
 					}
 					if (stop.get()) {
@@ -96,6 +105,12 @@ public final class SessionRunner {
 			}
 			if (error != null) {
 				throw new OpenCodeException("OpenCode event stream failed: " + error.getMessage(), error);
+			}
+			OpenCodeException failure = executionFailure.get();
+			if (failure != null) {
+				// The provider/session error is the real cause; never let it be mistaken
+				// for an empty model reply (which would fail the phase as a format error).
+				throw failure;
 			}
 			// Ensure server considers session idle before caller inspects files/diff.
 			try {

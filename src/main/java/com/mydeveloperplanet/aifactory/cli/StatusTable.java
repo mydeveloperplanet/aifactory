@@ -5,7 +5,9 @@ import java.time.Instant;
 import java.util.Optional;
 
 import com.mydeveloperplanet.aifactory.config.FactoryProperties;
+import com.mydeveloperplanet.aifactory.domain.Phase;
 import com.mydeveloperplanet.aifactory.domain.Plan;
+import com.mydeveloperplanet.aifactory.domain.ResumePoint;
 import com.mydeveloperplanet.aifactory.engine.RunState;
 
 /** Builds the one-table answer to {@code /status}. */
@@ -34,6 +36,10 @@ public final class StatusTable {
 			}
 			line(table, "pause", value);
 		});
+		if (state.phase() == Phase.FAILED && state.retryPoint() != ResumePoint.NONE) {
+			line(table, "retry", "/retry replays " + state.retryPoint().name().toLowerCase(java.util.Locale.ROOT)
+					+ (state.retryHintIndex() > 0 ? " (hint " + state.retryHintIndex() + ")" : ""));
+		}
 		if (state.step() != null && !state.step().isBlank()) {
 			String step = state.step();
 			if (plan.isPresent()) {

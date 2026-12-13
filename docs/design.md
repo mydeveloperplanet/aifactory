@@ -108,7 +108,10 @@ stateDiagram-v2
     Paused --> Planning: /resume
     Paused --> Implementing: /resume
     Paused --> Reviewing: /resume
-    Failed --> [*]
+    Failed --> Planning: /retry
+    Failed --> Implementing: /retry
+    Failed --> Reviewing: /retry
+    Failed --> [*]: /abort
     Done --> [*]
 ```
 
@@ -242,6 +245,7 @@ Anything starting with `/` is a command; **all other text is feedback** (D6).
 | `/status` | One table: run id, repo, worktree, branch, phase, step, attempts (implement 2/3, review 2/3), gate result, model per phase, quota reset time, elapsed. |
 | `/gate` | Run the gate now and print the result. |
 | `/pause` / `/resume` | Suspend / continue. `/resume` also clears a quota pause early (at your risk). |
+| `/retry` | Replay the engine step that failed, from the resume point recorded in `state.json`. |
 | `/abort` | End the run; worktree and transcript are left intact. |
 | `/help` | The vocabulary above. |
 | `/quit` | Exit; a running phase is paused, not killed. |
@@ -355,7 +359,7 @@ timeout: 900s
 ```
 
 * Runs in the worktree with a captured exit code, duration and the last 50 lines to `gate-<n>.log`.
-* Red gate → the failing output is fed to the implementer as feedback; up to **3 attempts** (configurable) per phase, then `FAILED` with everything on disk.
+* Red gate → the failing output is fed to the implementer as feedback; up to **3 attempts** (configurable) per phase, then `FAILED` with everything on disk. `FAILED` records the resume point, so `/retry` replays that step instead of forcing a hand-edited `state.json`.
 * The reviewer always sees the raw gate output, whether green or red.
 
 ---

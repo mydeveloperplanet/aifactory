@@ -244,15 +244,128 @@ class RunEngineDurabilityTest {
 	}
 
 	@Test
-	void aFailedRunCannotBeResumed() {
+	void aFailedRunIsNotResumedButPointsAtRetry() {
 		RunEngineTest.EngineFixture run = start();
 		run.engine().abort();
 
 		run.engine().resume(false);
 
 		assertThat(run.engine().state().phase()).isEqualTo(Phase.FAILED);
-		assertThat(run.warnings()).anySatisfy((warning) -> assertThat(warning).contains("nothing to resume"));
+		assertThat(run.warnings()).anySatisfy((warning) -> assertThat(warning).contains("/retry"));
 	}
+
+	@Test
+	void retryWithoutARecordedResumePointRefuses() {
+		RunEngineTest.EngineFixture run = start();
+		run.engine().abort();
+
+		// /abort records no retry point: /retry must refuse instead of guessing.
+		run.engine().retry();
+
+		assertThat(run.engine().state().phase()).isEqualTo(Phase.FAILED);
+		assertThat(run.warnings()).anySatisfy((warning) -> assertThat(warning).contains("no retry point"));
+	}
+
+	@Test
+	void aQuotaFailureDuringReviewPausesAtTheReviewResumePoint() throws Exception {
+		RunEngineTest.EngineFixture run = readyForReview();
+
+		run.gateway().failWith(rateLimited(Duration.ofMinutes(5)));
+		run.engine().approve(false);
+
+		RunState state = run.engine().state();
+		assertThat(state.phase()).isEqualTo(Phase.PAUSED);
+		Pause pause = state.pause().orElseThrow();
+		assertThat(pause.reason()).isEqualTo(PauseReason.QUOTA);
+		assertThat(pause.resumePhase()).isEqualTo(Phase.REVIEWING);
+		assertThat(pause.resumePoint()).isEqualTo(ResumePoint.REVIEW);
+		assertThat(state.reviewRevision()).isZero();
+		assertThat(run.run().artifacts().resolve("review-1.md")).doesNotExist();
+	}
+
+	@Test
+	void aPausedReviewPassKeepsItsNumberWhenResumed() throws Exception {
+		RunEngineTest.EngineFixture run = readyForReview();
+		run.gateway().failWith(rateLimited(Duration.ofMinutes(5)));
+		run.engine().approve(false);
+		run.gateway().replies.add(REVIEW_REPLY);
+
+		run.engine().resume(true);
+
+		assertThat(run.engine().state().phase()).isEqualTo(Phase.REVIEW_REVIEW);
+		assertThat(run.engine().state().reviewRevision()).isEqualTo(1);
+		assertThat(run.run().artifacts().resolve("review-1.md")).exists();
+	}
+
+	@Test
+	void anEmptyReviewReplyIsRepairedInTheSameSession() throws Exception {
+		RunEngineTest.EngineFixture run = readyForReview();
+
+		run.gateway().replies.add("");
+		run.gateway().replies.add(REVIEW_REPLY);
+		run.engine().approve(false);
+
+		assertThat(run.engine().state().phase()).isEqualTo(Phase.REVIEW_REVIEW);
+		assertThat(run.engine().state().reviewRevision()).isEqualTo(1);
+		assertThat(run.run().artifacts().resolve("review-1.md")).exists();
+		assertThat(run.warnings()).anySatisfy((warning) -> assertThat(warning).contains("empty"));
+		assertThat(run.gateway().prompts).filteredOn((prompt) -> prompt.contains("previous reply"))
+			.hasSize(1);
+	}
+
+	@Test
+	void aFailedReviewRecordsARetryPointAndRetryReplaysTheSamePass() throws Exception {
+		RunEngineTest.EngineFixture run = readyForReview();
+
+		run.gateway().replies.add("");
+		run.gateway().replies.add("");
+		run.engine().approve(false);
+
+		RunState failed = run.engine().state();
+		assertThat(failed.phase()).isEqualTo(Phase.FAILED);
+		assertThat(failed.retryPoint()).isEqualTo(ResumePoint.REVIEW);
+		assertThat(failed.reviewRevision()).isZero();
+
+		run.gateway().replies.add(REVIEW_REPLY);
+		run.engine().retry();
+
+		assertThat(run.engine().state().phase()).isEqualTo(Phase.REVIEW_REVIEW);
+		assertThat(run.engine().state().reviewRevision()).isEqualTo(1);
+		assertThat(run.run().artifacts().resolve("review-1.md")).exists();
+	}
+
+	private RunEngineTest.EngineFixture readyForReview() throws Exception {
+		RunEngineTest.EngineFixture run = start();
+		Files.writeString(run.worktree().resolve(".factory.yml"), "gate: exit 0\n");
+		queueRequest(run);
+		run.gateway().replies.add(PLAN);
+		run.engine().start();
+		run.gateway().onPrompt("CURRENT STEP", (prompt, count) -> {
+			try {
+				Files.writeString(run.worktree().resolve("step" + count + ".txt"), "x");
+			}
+			catch (java.io.IOException ex) {
+				throw new RuntimeException(ex);
+			}
+			return "ok";
+		});
+		run.engine().approve(false);
+		assertThat(run.engine().state().phase()).isEqualTo(Phase.IMPLEMENT_REVIEW);
+		return run;
+	}
+
+	private static final String REVIEW_REPLY = """
+			# Review 1
+
+			## Verdict
+			No blockers, no findings.
+
+			## Findings
+			- None
+
+			## Gate
+			gate passed
+			""";
 
 	@Test
 	void pauseForQuitLeavesAnIdleGateUntouched() {

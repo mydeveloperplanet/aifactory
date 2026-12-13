@@ -199,6 +199,14 @@ class CommandParserTest {
 	}
 
 	@Test
+	void parsesReplRetryAsItsOwnCommand() {
+		assertThat(parser.parseRepl("/retry")).isEqualTo(new ReplCommand.Retry());
+		assertThatThrownBy(() -> parser.parseRepl("/retry now"))
+			.isInstanceOf(CliUsageException.class)
+			.hasMessageContaining("/retry");
+	}
+
+	@Test
 	void rejectsUnknownSlashCommandBecauseOnlySlashCommandsAct() {
 		assertThatThrownBy(() -> parser.parseRepl("/deploy"))
 			.isInstanceOf(CliUsageException.class)

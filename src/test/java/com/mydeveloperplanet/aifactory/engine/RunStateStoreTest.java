@@ -52,6 +52,40 @@ class RunStateStoreTest {
 	}
 
 	@Test
+	void writesAndReadsTheRetryPointOfAFailedPhase() throws Exception {
+		Run run = new Run(RunId.of("abc123"), this.temp.resolve("repo"), this.temp.resolve("repo.factory-abc123"),
+				"factory/abc123", "deadbeef", Instant.parse("2026-12-08T10:00:00Z"));
+		RunState state = RunState.start(run).phase(Phase.FAILED).retryPoint(ResumePoint.REVIEW, 3);
+
+		RunStateStore store = new RunStateStore(run.factoryDir().resolve("state.json"));
+		store.save(state);
+
+		String json = Files.readString(store.stateFile());
+		assertThat(json).contains("\"retryPoint\":\"REVIEW\"", "\"retryHintIndex\":3");
+		RunState loaded = store.load().orElseThrow();
+		assertThat(loaded.retryPoint()).isEqualTo(ResumePoint.REVIEW);
+		assertThat(loaded.retryHintIndex()).isEqualTo(3);
+	}
+
+	@Test
+	void loadToleratesASnapshotWithoutARetryPoint() throws Exception {
+		Run run = new Run(RunId.of("abc123"), this.temp.resolve("repo"), this.temp.resolve("repo.factory-abc123"),
+				"factory/abc123", "deadbeef", Instant.parse("2026-12-08T10:00:00Z"));
+		Path file = run.factoryDir().resolve("state.json");
+		Files.createDirectories(file.getParent());
+		Files.writeString(file, """
+				{"runId":"abc123","repository":"%s","worktree":"%s","branch":"factory/abc123","baseHead":"deadbeef",
+				 "createdAt":"2026-12-08T10:00:00Z","updatedAt":"2026-12-08T10:00:00Z","phase":"FAILED",
+				 "step":"","attempt":1,"planRevision":0,"reviewRevision":0,"sessions":{},"feedbackCounts":{}}
+				""".formatted(run.repository(), run.worktree()));
+
+		RunState loaded = new RunStateStore(file).load().orElseThrow();
+
+		assertThat(loaded.retryPoint()).isEqualTo(ResumePoint.NONE);
+		assertThat(loaded.retryHintIndex()).isZero();
+	}
+
+	@Test
 	void loadIsEmptyWhenNoSnapshotExists() {
 		RunStateStore store = new RunStateStore(this.temp.resolve(".factory/state.json"));
 
